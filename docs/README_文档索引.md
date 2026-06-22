@@ -1,54 +1,101 @@
-# 项目设计文档索引
+# 项目文档索引（精简套装）
 
-> 项目：Agentic AI 威胁情报分析系统（单一 agent 核的 OSINT 自动化调查）
+> 项目：Agentic AI 威胁情报分析系统（multi-agent supervisor + 本地部署 LLM）
 > 文档语言：中文（论文最终转英文）；代码与注释：英文
-> 更新：2026-06-21
+> 更新：2026-06-21（架构翻新为 3-agent supervisor + 本地 LLM）
 
-## 已完成
+## 文档地图（只维护这几份）
 
-| 步骤 | 文档 | 状态 |
-|---|---|---|
-| **★ 权威** | [00 最终系统设计文档（按 7 层框架）](00_最终系统设计文档.md) | ✅ 架构唯一权威 |
-| Step 0 | [可行性与创新点](Step0_可行性与创新点.md) | ✅ 完成 |
-| Step 1 | [目标与需求](Step1_目标与需求.md) | ✅ 完成 |
-| Step 2 | [MVP 范围与评估指标](Step2_MVP范围与评估指标.md) | ✅ 完成 |
-| Step 3 | [流程设计](Step3_流程设计.md) | ✅ 完成 |
-| Step 4–5 | [架构与模块设计](Step4-5_架构与模块设计.md) | ✅ 完成 |
-| Step 5b | [Tool / Skill / Harness 分类](Step5b_Tool-Skill-Harness分类.md) | ✅ 完成 |
-| Step 6 | [数据结构与存储设计](Step6_数据与存储设计.md) | ✅ v1 建议版 |
-| Step 7 | [API 设计](Step7_API设计.md) | ✅ v1 建议版 |
-| Step 8 | [文件夹结构与实现计划（A→I）](Step8_文件夹结构与实现计划.md) | ✅ 完成 |
-| Step 9 | [开发路径与里程碑（增量分层）](Step9_开发路径与里程碑.md) | ✅ 完成 |
-
-## 待进行
-
-| 步骤 | 内容 |
-|---|---|
-| Step 10–11 | 分模块实现 + 迭代测试 |
-| Step 12 | Evaluation 执行（指标已在 Step 2 前置定义） |
-| Step 13 | 论文与文档（贯穿全程） |
-| Step 14 | 答辩与展示材料 |
+- **[00_最终系统设计文档](00_最终系统设计文档.md)** — ★ 架构唯一权威，按 7 层框架，含全部设计细节。
+- **[待定决策清单](待定决策清单.md)** — 我们仍需自己定/研究的点。
+- **[L0落地清单](L0落地清单.md)** — L0 任务拆解(T0–T7) + 指挥 Claude Code 的 prompt。
+- **本 README** — 索引 + 核心决策速查 + 开发路径。
+- `CLAUDE.md` — 给 Claude Code 的薄约束（自动加载）。
+- `backend/` — 代码目录（尚未创建；L0 开始创建）。
 
 ## 核心决策速查
 
-- **前端**：React + TypeScript（按导师 demo UI）。
-- **LLM**：托管的开源权重模型（Qwen/Llama/DeepSeek）+ LiteLLM；不需本地 GPU。
-- **OSINT**：TIER1 WHOIS/DNS/AbuseIPDB/URLHaus + TIER2 VirusTotal/OTX/Shodan + Threat Feeds（不含 URLScan）；IP+domain 用到的源优先做深。
-- **指标类型**：映射规则 5 类全写；IP+domain 做深，hash/URL 留桩，alert 后置。
-- **架构：单一 agent 核 + 模块**（MVP）。架构权威见 [00 最终系统设计文档](00_最终系统设计文档.md)。唯一决策循环 = ② Agentic 层；判据：有几个独立 LLM 决策循环（"组件多/并发查多源"都不算多 agent）。
-  - **② Agentic**：Planning Agent + Tool select & execute Agent + Context Memory。
-  - **③ OSINT**：TIER1 WHOIS/DNS/AbuseIPDB/URLHaus + TIER2 VirusTotal/OTX/Shodan + Threat Feeds（不含 URLScan）。
-  - **④ Storage**：PostgreSQL/SQLite。
-  - **⑤ Reasoning**：Correlation Engine + LLM Reasoner + Risk Scorer → Summary & recommendations。
-  - **⑥ Observability**：TruLens（trace/confidence/decision logging）。
-  - **⑦ Reporting**：威胁摘要+证据链+时间线；导出 PDF/HTML/JSON(=STIX 2.1, +ATT&CK/TLP)。
-- **Critic**：**当前版本不做**，列为未来扩展（后续如需可信度再扩列；可作自主 agent，是唯一多 agent 亮点）。
-- **多/单 agent 决策**：先做单 agent 核（省力、可控、好评估）；省下时间投到评估。多 agent 性价比不划算，不强行做。
-- **风险评分**：半确定性 rubric（公式算分）+ LLM 仅判定 infrastructure context。
-- **停止条件**：规则为主（harness 硬上限）+ LLM 软信号一票；置信度阈值是其中一条"达标停"。
-- **存储（两块分清）**：Context Memory（第②层工作记忆，LangGraph state）+ Evidence Storage（第④层 PostgreSQL，结构化 finding/metadata/per-investigation 全量证据）；FAISS 后置。
-- **输出格式**：双视图——分析师视图（Dashboard）+ SIEM/SOAR 摄取视图（STIX 2.1 必做，MITRE ATT&CK + TLP 强烈建议）。
+- **架构：multi-agent supervisor（导师指定，≥3 agent）**
+  - **Orchestrator Agent**（含 Planning）：主管/唯一控制点；规划、派活、动态调整、决定 continue/stop/uncertain、握预算与停止。
+  - **Tool-use / Action Executor Agent**：tool-use agent；选工具、**跨源 pivot**（域名→DNS→IP→AbuseIPDB/Shodan）、出错降级、并发跑 Fetcher（Fetcher 是工具，不是 agent）。
+  - **Reasoning Agent**：关联/评分/算置信度/判够不够（回报 `{verdict,confidence,gaps,recommended_next}`）/写最终报告内容。
+  - 通信：数据走**共享 state（案卷）** + Orchestrator 路由控制权；**非 MCP**。
+  - 规划**自适应**（早停/定向补缺/追线索/按类型变策略），非死 pipeline。
+- **LLM：候选 Qwen / Llama 3 / Mistral**；统一经 LiteLLM 调用。开发期可先用 Qwen API；后期换本地 vLLM 只改配置。最终主模型需在 dev set 上验证后冻结，不能在 holdout 上边试边选。
+- **OSINT**：TIER1 WHOIS/DNS/AbuseIPDB/URLHaus + TIER2 VirusTotal/OTX/Shodan + Threat Feeds（不含 URLScan）。
+- **指标类型**：映射 5 类全写；IP+domain 做深，hash/URL 留桩，alert 后置。
+- **存储**：Context Memory（②层工作记忆，LangGraph state）+ Evidence Storage（④层 PostgreSQL/SQLite）；FAISS 后置。
+- **报告**：内容由 Reasoning 生成；导出 PDF/HTML/JSON(=STIX 2.1)+ATT&CK/TLP 为确定性工具。
+- **停止条件**：硬规则（轮数≤2–3/预算/置信阈值/无新证据/源查完）+ LLM 软信号一票；有 uncertain 终态。
+- **Critic**：当前不做，列为未来扩展（可作第 4 个 agent）。
+- **评估**：B0 单次 LLM、B1 固定 pipeline（"死规矩"反衬自适应 planner）；测试集含 pivot 样本；注意标签泄漏。
+- **模型选择**：L2b 接入 LiteLLM 后保持模型可配置；L3.5 用 dev set 比较 Qwen / Llama 3 / Mistral 的 schema 合规率、推理质量、延迟/显存、grounding，选定 final model 后再跑 L6 holdout。
 
-## 待导师确认
+## 开发路径（定稿｜增量分层，换零件不拆机器）
 
-完整清单见 → [待导师确认清单](待导师确认清单.md)（已分高/中/低优先级，可直接带去沟通）。
+> 原则：先搭骨架 + 稳定接口，每层只替换某个零件实现，骨架不变；早期层复用为评估基线。
+> **三条铁律**：① 编排锁 **LangGraph**（不用 crewAI）；② L0 只放"接口 + 最小可用实现"，**不堆空业务函数**（避免壳上套壳/假进度）；③ 三个基线**独立入口**从一开始就分开：`run_fixed_pipeline()`(B1) / `run_supervisor_system()` / `run_single_llm_baseline()`(B0)。
+> 主报告前端从 L0 起逐层成形（**不拖到 L5**）；评估埋点从 L2 起持续记；LLM 一律走 `core/llm.py`，确定性逻辑（停止/评分/schema）不走 LLM。
+
+### L0 — 端到端产品骨架
+- **目标**：最小完整 investigation 跑通。
+- **DoD**：FastAPI 收 IOC｜DNS fetcher 返回 evidence｜SQLite 写 `investigations/evidence/agent_logs`｜React 最简报告页显示 indicator/DNS evidence/log｜type check 通过。
+- **预留**：5 表最小字段、`InvestigationState`、`Fetcher` interface、`Store` repository、`InvestigationResult`、前端 report layout。（`evidence.id` 从此稳定）
+- **不要做**：LLM、LangGraph、风险评分、Agent Lab。
+
+### L1 — 多源固定流程（= B1）
+- **目标**：固定流程多源取证，形成可复用 baseline。
+- **DoD**：`sources.yaml` + registry 加载｜多 fetcher 可运行｜domain resolve→IP 的**确定性** pivot｜单源失败降级｜**B1 可独立调用**｜前端显示 source cards。
+- **预留**：`SourcePlan`、`SourceStatus`(queried/failed/skipped)、`normalized evidence`、`pivot_of/derived_from` 字段雏形。
+- **不要做**：agent 动态选源、LLM 判断停止。
+
+### L1.5 — 评估脚手架 v0
+- **目标**：早期回归 + baseline runner。
+- **DoD**：smoke dataset 10–20｜eval runner 可跑 B1｜输出 accuracy/query_count/source_coverage/latency｜结果存 JSON/CSV。
+- **预留**：B0/system runner slot、metric collector、`pivot_required` 标记、**dev/holdout 切分策略（防泄漏）此时定**。eval runner 可断点续跑/缓存。
+- **不要做**：正式论文结论、大规模调参（smoke 只做回归与管线验证）。
+
+### L2a — Supervisor 骨架（先弱智能，无 LLM）
+- **目标**：LangGraph 3-agent 结构跑通。
+- **DoD**：Orchestrator/Executor/Reasoning 节点存在｜Executor 调 L1 dispatcher｜Reasoning 先**规则/模板**评估｜loop 回边接通｜**硬停止条件**生效｜agent_logs 每步落库｜前端调查后显示 Agent Log。
+- **预留**：`ReasoningResult`、`gaps`、`recommended_next`、`BudgetState`、`stop_reason`。
+- **不要做**：复杂 LLM prompt、adaptive 策略、TruLens。（规则版 Reasoning 是一次性脚手架，别投入太多）
+
+### L2b — LiteLLM + B0 + 最小 LLM Reasoning
+- **目标**：LLM 接入统一化 + 补齐 B0。
+- **DoD**：`core/llm.py` 是唯一 LiteLLM wrapper（dev 指千问 API，后期换本地 vLLM 只改 config）｜`.env`/`config.yaml`/`config.py` 生效｜B0 可跑｜Reasoning Agent 生成 rationale/gaps｜eval runner 输出 B0/B1/system smoke 三方对比。
+- **预留**：model config switch、prompt templates、token/latency logging。
+- **不要做**：供应商 SDK 直连、让 LLM 算确定性分数。
+
+### L3 — 可信报告
+- **目标**：证据链 + 风险/置信度让报告站得住。
+- **DoD**：claim 绑定 evidence_id｜risk score/level 由 **rubric 公式**算｜confidence 由**公式**算｜报告含 summary/evidence chain/recommendations｜主报告前端基本成型｜**dev 集 ~50 开始用于校准**。
+- **预留**：`RiskAssessment`、`FactorScore`、`Claim`、`ReportContent`、confidence calibration fields。
+- **不要做**：最终 holdout 评估、PDF/HTML 优化、把 confidence 完全交给 LLM。
+
+### L3.5 — 模型验证 checkpoint
+- **目标**：在 dev set 上选择最终主模型。
+- **DoD**：比较 Qwen / Llama 3 / Mistral 的 schema 合规率、推理质量、证据 grounding、延迟/显存与稳定性｜冻结 final model 与 decoding 参数。
+- **不要做**：在 holdout 上试模型或调 prompt/参数。
+
+### L4 — Adaptive Planner（RQ1 主战场）
+- **目标**：证明不是固定 pipeline。
+- **DoD**：early stop｜targeted gap filling｜pivot｜uncertain｜stop_reason｜per-iteration confidence｜前端展示决策/pivot 轨迹｜eval 可算 RQ1 指标。
+- **预留/用**：decision trace、query efficiency metric、confidence curve export。
+- **不要做**：新增 Critic、大改前端结构。
+
+### L5 — Agent Lab + 可观测 + 导出
+- **目标**：增强 demo、解释性、交付格式。
+- **DoD**：Agent Lab 按 source/tool/evidence 查看 raw/normalized/reasoning｜TruLens 接入但不干扰主流程｜JSON/STIX 导出可用｜PDF/HTML 视时间实现。
+- **预留**：exporter interface、observer interface、`/ask` 历史追问接口。
+- **不要做**：改核心 agent 架构、让可观测逻辑回喂 agent state。
+
+### L6 — 终评与论文结果（封版层，非开发层）
+- **目标**：论文级实验结果。
+- **DoD**：holdout 100–150｜防泄漏切分｜含 pivot 样本｜B0/B1/system 全量跑完｜RQ1/RQ2/RQ3 表与图｜3–5 个 case study。
+- **不要做**：临时改算法刷结果、混用 dev 和 holdout、修改 baseline 口径。
+
+> 稳定接口：Fetcher / Planner / Executor / Reasoning / Scorer / Store / Exporter / Observer。签名先定死，后续换实现不动调用方。
+
+## 待定决策
+见 [待定决策清单](待定决策清单.md)。

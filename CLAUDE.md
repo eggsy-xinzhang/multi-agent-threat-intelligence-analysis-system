@@ -1,76 +1,111 @@
-> 本文件只放"每个 session 都要用、不内联就容易跑偏"的东西。
-> **设计文档是唯一 source of truth**；细节一律去对应文档查，不在此复制。
-> 架构权威：`docs/00_最终系统设计文档.md`。
+# CLAUDE.md
 
-## 1. 项目概述
+## 1. Project Positioning
 
-LLM Agent 编排的**威胁情报分析系统**：分析师输入单个指标（IP / URL / Domain / File Hash / Alert），系统自动调查多个 OSINT 源、迭代取证，输出结构化报告（风险评分 + 证据链 + 时间线 + 归因 + 建议），报告供分析师阅读，也可被 SIEM/SOAR 摄取。硕士毕设；
+Agentic AI threat intelligence analysis system: one raw indicator goes through a 3-agent supervisor loop to collect OSINT evidence, reason over it, and produce an explainable structured report.
 
-## 2. 技术栈与硬约束
+## 2. Tech Stack And Hard Constraints
 
-已定：
-- 编排 **LangGraph**｜LLM 接入 **LiteLLM**｜后端 **FastAPI**｜前端 **React + TypeScript**｜可观测 **TruLens**｜容器化 **Docker**。
-- 存储 **PostgreSQL 或 SQLite**（MVP 可先 SQLite，同接口换驱动）。
-- LLM：**托管的开源权重模型**（免本地 GPU）。具体型号 **TBD**（Qwen / Llama / DeepSeek 之一）。
-- OSINT 源：TIER1 `WHOIS / DNS / AbuseIPDB / URLHaus` + TIER2 `VirusTotal / OTX / Shodan` + `Threat Feeds`。
-- 指标类型 MVP：**IP + domain 做深**；hash/URL 留桩；alert 后置。
-- 向量库 FAISS、Critic 验证：**后置，不在 MVP**。
-- 文档用中文；**代码与注释用英文**。
+- Architecture source of truth: `00_最终系统设计文档.md`; unresolved choices live in `待定决策清单.md`.
+- Agent orchestration: LangGraph supervisor pattern, with Orchestrator as the only control point.
+- Do not introduce crewAI or another agent orchestration runtime into the MVP execution path.
+- LLM access: LiteLLM only. Do not call OpenAI/Qwen/Anthropic/Ollama/vLLM/vendor SDKs directly from business code.
+- LiteLLM strategy: development points LiteLLM at Qwen API; later local vLLM replacement must be config-only, with no application code changes.
+- Config strategy: `.env` for secrets/endpoints, `config.yaml` for non-secret runtime policy, `backend/app/core/config.py` for loading, `backend/app/core/llm.py` for the only LiteLLM wrapper.
+- Backend: FastAPI.
+- Storage: SQLite first, PostgreSQL later; use SQLAlchemy 2.x plus repository interfaces so changing DB is a connection/config change.
+- Frontend: React + TypeScript.
+- Observability: TruLens plus persisted `agent_logs`.
+- Deployment: Docker.
+- Python package management: `uv`; virtual environment: `.venv/`.
+- Code and comments must be English. Current design docs are Chinese.
+- Deterministic logic must stay deterministic: stop conditions, scoring formulas, schema validation, budgets, source de-duplication, and export formatting do not use LLMs.
 
-TBD（见 `docs/待导师确认清单.md`，未定前不要写死）：开源模型选型、风险评分权重/阈值、DB 表结构、**类型→源映射表**、评估数据集、置信度公式与基线。
+## 3. Directory Structure
 
-## 3. 架构速览
+Planned structure should reflect the 7-layer architecture:
 
-数据流（7 层）：`①输入 → ②Agentic → ③OSINT → ④存储 → ⑤推理 → ⑥可观测 → ⑦报告`。
-**单一 agent 核**：唯一决策循环在 ②（Planning Agent + Tool select & execute Agent + Context Memory）；⑤ 的 Correlation/Reasoner/Risk Scorer 是跑完即返回的模块。运行时有**重规划回边**（⑤ 证据不足 → 回 ②，受硬上限约束）。
-模块拆分与接口契约见 `docs/Step4-5_架构与模块设计.md`；开发顺序见 `docs/Step9_开发路径与里程碑.md`。
+```text
+backend/
+  app/
+    api/                  # FastAPI routes and DTOs
+    core/                 # config, LiteLLM wrapper, logging, constants
+    models/               # Pydantic schemas and ORM models
+    input/                # L1: indicator detection, normalization, validation
+    agents/               # L2: LangGraph graph, Orchestrator, Executor, Reasoning
+    osint/                # L3: sources.yaml, fetcher tools, source adapters
+    storage/              # L4: repositories, migrations, SQLite/PostgreSQL boundary
+    reasoning/            # L5: correlation, scorer, sufficiency, report content
+    observability/        # L6: TruLens hooks, trace writers, agent log helpers
+    reporting/            # L7: STIX/JSON, HTML, PDF exporters
+frontend/
+  src/                    # React + TS UI
+docs/                     # optional future docs; current root docs stay authoritative
+tests/                    # backend/frontend tests as the project grows
+docker/                   # deployment assets when introduced
+```
 
-## 4. Agent 专项（点到为止，详见文档）
+Do not create folders just to satisfy this map. Add them when implementation reaches that layer.
 
-- **控制流约定**（plan→execute→store→reason→report + 重规划 + 停止条件）→ `docs/Step3_流程设计.md`。
-- **停止条件**：规则为主（轮数/预算/置信阈值/无新证据/源查完），LLM 软信号仅一票，规则引擎最终裁决。
-- **Tool / Skill / Harness 分类与新增规范**（新增能力前先归类，LLM 不碰确定性逻辑）→ `docs/Step5b_Tool-Skill-Harness分类.md`。
-- **评估指标**（RQ1–3 + 基线 B0/B1）→ `docs/Step2_MVP范围与评估指标.md`。
-- **稳定接口契约**（Fetcher/Planner/Executor/Scorer/Synthesizer/Store/Exporter/Observer）→ `docs/Step9_开发路径与里程碑.md` §1。
+## 4. Development Path Quick Reference
 
-## 5. 约定与规则
+- L0: End-to-end product skeleton with one DNS fetcher, SQLite, API, and minimal React report.
+- L1: Multi-source fixed pipeline via `sources.yaml`; this is B1 and must stay independently runnable.
+- L1.5: Thin eval runner with smoke dataset and B0/system runner slots.
+- L2a: LangGraph supervisor skeleton without LLM; hard stop rules and persisted `agent_logs`.
+- L2b: LiteLLM wrapper, B0 baseline, and minimal LLM Reasoning.
+- L3: Evidence chain, claim-to-evidence IDs, rubric risk scoring, confidence formula, main report UI.
+- L3.5: Dev-set model validation for Qwen / Llama 3 / Mistral; freeze final model before holdout.
+- L4: Adaptive planning: early stop, targeted gap filling, pivot, uncertain state.
+- L5: Agent Lab, TruLens observability, JSON/STIX export, optional PDF/HTML.
+- L6: Final evaluation and thesis results; not optional, not Critic.
 
-代码/命名：
-- 代码与注释一律**英文**；模块目录按 `docs/Step4-5` 的拆分（`core/ osint/ synthesis/ memory/ storage/ llm/ observability/ api/ frontend/`）。
-- 新增能力先判定 Tool / Skill / Harness（见 §4），放进对应位置。
-- 面向接口编程：加源=多一份配置；升级=换实现，**不动调用方与图结构**。
+## 5. Document Map
 
-工作方式（重要）：
-- **改完代码就跑 type check。**
-- **只做最小改动，不要重构无关代码。**
-- **实现前若要偏离设计文档，先告诉我并说明原因**，不要擅自改架构。
-- **不确定两种方案时，把两个都解释清楚让我选**，不要替我拍板。
-- 遇到 TBD 项，按"建议版"标注假设并提示我确认，不要当成已定写死。
-- **每个子任务完成后，自动输出：① 新增了什么功能（一张表，按文件/能力列）；② 用户可立即执行的验证命令（复制即跑）。**
+- `README_文档索引.md`: entry point, core decisions, development path, quick lookup.
+- `00_最终系统设计文档.md`: architecture authority; follow this before local preference.
+- `待定决策清单.md`: open research/engineering/scope decisions; do not silently freeze them.
+- `CLAUDE.md`: thin auto-loaded guardrails only; it does not replace design docs.
 
-## 6. 命令
+## 6. Commands
 
-> 以下命令均在 `backend/` 目录下执行。
+TODO: build command.
 
-- 构建（依赖安装）：`pip install -r requirements.txt`
-- 运行 CLI（A4）：`python -m app.main <indicator>`（例：`python -m app.main 185.220.101.47`）
-- 运行后端 API（H1 后）：`uvicorn app.api.main:app --reload`
-- type check：`mypy app/`（待 mypy 加入 requirements 后启用）
-- 测试：`python -m pytest tests/ -v`
-- 评估（eval）：<!-- TODO: I 阶段补充 -->
+TODO: test command.
 
-## 7. 文档地图
+Run command:
 
-- `docs/00_最终系统设计文档.md` — **★ 架构唯一权威**，按 7 层框架。
-- `docs/README_文档索引.md` — 总索引 + 核心决策速查。
-- `docs/Step0_可行性与创新点.md` — 选题可行性、创新点（早期，含已废弃的 Streamlit 讨论）。
-- `docs/Step1_目标与需求.md` — 目标、用户、RQ、功能/非功能需求、技术栈。
-- `docs/Step2_MVP范围与评估指标.md` — MVP 裁剪 + 评估指标 + 基线。
-- `docs/Step3_流程设计.md` — 端到端流程、停止条件、UI 流程。
-- `docs/Step4-5_架构与模块设计.md` — 分层架构、组件、风险评分 rubric、模块拆分。
-- `docs/Step5b_Tool-Skill-Harness分类.md` — Tool/Skill/Harness 归类。
-- `docs/Step6_数据与存储设计.md` — 代码数据模型 + DB schema + 存储策略。
-- `docs/Step7_API设计.md` — FastAPI 端点、请求/响应 schema、实时策略。
-- `docs/Step8_文件夹结构与实现计划.md` — 架构图、目录树、模块表、数据流、配置驱动示例、A→I 实现 backlog（AI 可执行）。
-- `docs/Step9_开发路径与里程碑.md` — 增量分层、稳定接口、DoD、工时。
-- `docs/待导师确认清单.md` — 所有 TBD 与待确认项。
+```bash
+cd backend && uv run python -m app.main
+```
+
+Type check:
+
+```bash
+cd backend && uv run pyright app
+cd frontend && npm run typecheck
+```
+
+## 7. Conventions And Rules
+
+- Make the smallest change that satisfies the task. Do not refactor unrelated code.
+- If a requested change deviates from the design docs, explain why before changing direction.
+- If two reasonable implementation paths remain, explain both options and let the user choose.
+- After changing code, always run type check. If the type check command is still TODO, say that it is unavailable.
+- Keep stable interfaces stable: Fetcher, Planner, Executor, Reasoning, Scorer, Store, Exporter, Observer.
+- Treat Fetchers, exporters, and DB repositories as tools/harness code, not agents.
+- Agents communicate through LangGraph state plus Orchestrator routing, not MCP or free agent-to-agent chat.
+- Orchestrator owns planning, routing, budget, stop/continue/uncertain decisions, and final handoff.
+- Executor owns tool choice, OSINT querying, fallback, and pivot such as domain -> DNS -> IP -> AbuseIPDB/Shodan.
+- Reasoning owns correlation, gaps, confidence rationale, recommendations, and final report content.
+- Store raw evidence in DB; keep state as a working summary with normalized evidence and budget/status.
+- Every claim or conclusion should reference evidence IDs when evidence exists.
+- Do not write raw SQL in agents; use repository/tool interfaces.
+- Prefer config-driven OSINT source registration over hard-coded source branching.
+- Keep the OSINT source registry at `backend/app/osint/sources.yaml`.
+- First frontend flow should wait for investigation completion, then show the report plus persisted agent trace/logs. Use live polling/SSE only if explicitly requested later.
+- Do not add Critic, FAISS, SOAR integration, full alert parsing, or deep hash/URL workflows unless explicitly requested.
+- Build baselines B0/B1 only when working on evaluation; avoid mixing evaluation shortcuts into product code.
+- Preserve label-leakage awareness when creating datasets or evaluation logic.
+- Keep reports deterministic for STIX/TLP/severity formatting; LLM may draft content, not schema guarantees.
+- Before declaring work complete, verify what can be verified and name anything still TODO.
