@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _uuid() -> str:
+    return str(uuid.uuid4())
+
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+
+
+class IndicatorType(str, Enum):
+    ip = "ip"
+    domain = "domain"
+    url = "url"
+    hash = "hash"
+    alert = "alert"
+
+
+class Source(str, Enum):
+    dns = "dns"
+    whois = "whois"
+    abuseipdb = "abuseipdb"
+    urlhaus = "urlhaus"
+    virustotal = "virustotal"
+    otx = "otx"
+    shodan = "shodan"
+
+
+class Verdict(str, Enum):
+    malicious = "malicious"
+    suspicious = "suspicious"
+    benign = "benign"
+    unknown = "unknown"
+
+
+class InvestigationStatus(str, Enum):
+    running = "running"
+    completed = "completed"
+    failed = "failed"
+    uncertain = "uncertain"
+
+
+# ---------------------------------------------------------------------------
+# Core models
+# ---------------------------------------------------------------------------
+
+
+class Evidence(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    investigation_id: str
+    source: Source
+    raw_data: dict[str, Any] = Field(default_factory=dict)
+    normalized: dict[str, Any] = Field(default_factory=dict)
+    verdict: Verdict = Verdict.unknown
+    error: str | None = None
+    fetched_at: datetime = Field(default_factory=_now)
+
+
+class AgentLog(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    investigation_id: str
+    step: int
+    component: str
+    action: str
+    detail: str
+    timestamp: datetime = Field(default_factory=_now)
+
+
+class InvestigationState(BaseModel):
+    """Mutable working state passed through the investigation pipeline."""
+
+    id: str = Field(default_factory=_uuid)
+    indicator: str
+    type: IndicatorType
+    status: InvestigationStatus = InvestigationStatus.running
+    evidence: list[Evidence] = Field(default_factory=list)
+    logs: list[AgentLog] = Field(default_factory=list)
+
+
+class InvestigationResult(BaseModel):
+    """Completed investigation snapshot returned to the caller."""
+
+    id: str
+    indicator: str
+    type: IndicatorType
+    status: InvestigationStatus
+    evidence: list[Evidence]
+    logs: list[AgentLog]

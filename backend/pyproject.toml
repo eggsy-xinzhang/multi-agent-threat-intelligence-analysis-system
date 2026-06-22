@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest", "pyright", "ruff"]
+dev = ["pytest", "pyright", "ruff", "httpx2"]
 
 [tool.pyright]
 pythonVersion = "3.11"
