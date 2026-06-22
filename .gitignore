@@ -8,3 +8,5 @@ venv/
 *.log
 .claude/memory/
 CLAUDE.local.md
+*.db
+*.Rhistory

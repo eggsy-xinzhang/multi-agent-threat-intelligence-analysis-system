@@ -1,0 +1,25 @@
+# Core
+pydantic>=2.0
+pydantic-settings>=2.0
+pyyaml>=6.0
+python-dotenv>=1.0
+
+# Orchestration (L2+)
+langgraph>=0.2
+litellm>=1.40
+
+# Backend API (H1+)
+fastapi>=0.111
+uvicorn[standard]>=0.29
+
+# Storage (B1+)
+sqlalchemy>=2.0
+
+# OSINT fetchers (C1+, D2+)
+dnspython>=2.6
+python-whois>=0.9
+requests>=2.31
+
+# Testing
+pytest>=8.0
+pytest-asyncio>=0.23
