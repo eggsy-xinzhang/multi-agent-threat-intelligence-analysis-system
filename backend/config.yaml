@@ -1,0 +1,18 @@
+llm:
+  # `model` MUST be a complete LiteLLM model id including the provider prefix that selects
+  # the OpenAI-compatible route, e.g. `openai/qwen-plus`. A bare `qwen-plus` makes LiteLLM
+  # guess the provider and mis-routes. To swap to local vLLM later, change `model` to
+  # `openai/<served-model>` and `api_base` only — no application code change.
+  model: openai/qwen-turbo
+  api_base: https://dashscope.aliyuncs.com/compatible-mode/v1
+  api_key_env: DASHSCOPE_API_KEY
+  temperature: 0.0
+  max_tokens: 200
+  timeout_seconds: 30
+  response_format: json_object   # passed through when set; parsing fallback still applies
+
+reasoning:
+  mode: rule          # rule | llm
+
+logging:
+  log_llm_metadata: true

@@ -3,8 +3,26 @@ from __future__ import annotations
 import pytest
 
 from app.agents.graph import run_supervisor_system
+from app.core.config import AppConfig, LLMConfig, LoggingConfig, ReasoningConfig
 from app.models import InvestigationStatus
 from app.service import run_fixed_pipeline
+
+
+def _reasoning_cfg(mode: str = "rule") -> AppConfig:
+    return AppConfig(
+        llm=LLMConfig(
+            model="openai/fake-model",
+            api_base="https://example.test/v1",
+            api_key_env="UNUSED",
+            api_key="fake",
+            temperature=0.0,
+            max_tokens=100,
+            timeout_seconds=5,
+            response_format=None,
+        ),
+        reasoning=ReasoningConfig(mode=mode),  # type: ignore[arg-type]
+        logging=LoggingConfig(log_llm_metadata=True),
+    )
 
 
 @pytest.mark.usefixtures("no_default_db")
@@ -72,3 +90,35 @@ class TestSupervisorGraph:
     def test_b1_non_regression(self, tmp_db_store, mock_fetchers):
         r = run_fixed_pipeline("example.com", store=tmp_db_store)
         assert r.iterations == 0 and r.stop_reason is None
+
+    def test_system_graph_llm_reasoning_mode(self, monkeypatch, tmp_db_store, mock_fetchers):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+
+        def fake_complete_json(messages, config=None):
+            class R:
+                data = {
+                    "gaps": [],
+                    "recommended_next": [],
+                    "rationale": "LLM says enough evidence.",
+                }
+                model = "fake-model"
+                latency_ms = 5.0
+                prompt_tokens = 10
+                completion_tokens = 20
+
+            return R()
+
+        monkeypatch.setattr("app.agents.reasoning.complete_json", fake_complete_json)
+
+        r = run_supervisor_system("example.com", store=tmp_db_store)
+
+        assert r.stop_reason == "sufficient"
+        assert any(
+            l.component == "reasoning" and l.action == "llm_metadata" for l in r.logs
+        )
+        assert any(
+            "LLM says enough evidence" in l.detail
+            for l in r.logs
+            if l.action == "assess"
+        )

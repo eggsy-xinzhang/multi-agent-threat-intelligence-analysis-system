@@ -144,8 +144,10 @@ def test_b1_is_in_runners() -> None:
     assert "b1" in RUNNERS
 
 
-def test_b0_not_in_runners() -> None:
-    assert "b0" not in RUNNERS, "B0 must not exist as a stub before L2b"
+def test_b0_in_runners() -> None:
+    from app.baselines.b0 import run_single_llm_baseline
+    assert "b0" in RUNNERS
+    assert RUNNERS["b0"] is run_single_llm_baseline
 
 
 def test_system_in_runners() -> None:
@@ -190,7 +192,7 @@ def test_run_eval_timing_is_populated(tmp_path: Path, monkeypatch: pytest.Monkey
 
 def test_run_eval_unknown_runner_raises(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="not registered"):
-        run_eval(_write_dataset(tmp_path), runner_name="b0")
+        run_eval(_write_dataset(tmp_path), runner_name="nonexistent")
 
 
 # ---------------------------------------------------------------------------
@@ -353,3 +355,102 @@ def test_eval_runner_system(tmp_path: Path, mock_fetchers) -> None:
     assert summary.case_count == 2
     assert summary.pipeline_success_rate == pytest.approx(1.0)
     assert summary.verdict_accuracy is None
+
+
+# ---------------------------------------------------------------------------
+# B0 runner (T4)
+# ---------------------------------------------------------------------------
+
+
+def test_eval_runner_b0(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeLLMResult:
+        model = "fake-model"
+        latency_ms = 1.0
+        prompt_tokens = 1
+        completion_tokens = 1
+
+        def __init__(self) -> None:
+            self.data = {
+                "gaps": ["needs OSINT evidence"],
+                "recommended_next": ["run_osint_enrichment"],
+                "rationale": "single LLM call only",
+            }
+
+    monkeypatch.setattr(
+        "app.baselines.b0.complete_json",
+        lambda messages, **kw: _FakeLLMResult(),
+    )
+
+    dataset = tmp_path / "smoke.json"
+    dataset.write_text(
+        json.dumps([{
+            "id": "b0-1", "indicator": "example.com", "type": "domain",
+            "split": "smoke", "label": "benign",
+            "pivot_required": False, "expected_sources": [], "notes": "",
+        }]),
+        encoding="utf-8",
+    )
+
+    summary = run_eval(
+        dataset_path=dataset,
+        runner_name="b0",
+        splits={"smoke"},
+        eval_db_url=f"sqlite:///{tmp_path}/eval.db",
+    )
+
+    assert summary.runner == "b0"
+    assert summary.case_count == 1
+    assert summary.pipeline_success_rate == pytest.approx(1.0)
+    assert summary.verdict_accuracy is None
+
+
+# ---------------------------------------------------------------------------
+# T7 — Three-runner consolidated checks
+# ---------------------------------------------------------------------------
+
+
+def test_eval_runner_has_three_runners() -> None:
+    assert {"b0", "b1", "system"} <= set(RUNNERS)
+
+
+@pytest.mark.usefixtures("no_default_db")
+def test_eval_three_runner_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_fetchers
+) -> None:
+    dataset = tmp_path / "smoke.json"
+    dataset.write_text(
+        json.dumps([{
+            "id": "s-1", "indicator": "example.com", "type": "domain",
+            "split": "smoke", "label": "benign",
+            "pivot_required": True, "expected_sources": ["dns", "whois"], "notes": "",
+        }]),
+        encoding="utf-8",
+    )
+
+    def fake_complete_json(messages, config=None):
+        class R:
+            data = {"gaps": [], "recommended_next": [], "rationale": "ok"}
+            model = "fake-model"
+            latency_ms = 1.0
+            prompt_tokens = 1
+            completion_tokens = 1
+        return R()
+
+    # Patch both import sites; app.core.llm patch is belt-and-suspenders.
+    monkeypatch.setattr("app.baselines.b0.complete_json", fake_complete_json)
+    monkeypatch.setattr("app.agents.reasoning.complete_json", fake_complete_json)
+
+    summaries = [
+        run_eval(
+            dataset,
+            runner_name=name,
+            splits={"smoke"},
+            eval_db_url=f"sqlite:///{tmp_path}/{name}.db",
+        )
+        for name in ("b0", "b1", "system")
+    ]
+
+    assert [s.runner for s in summaries] == ["b0", "b1", "system"]
+    assert all(s.case_count == 1 for s in summaries)
+    assert all(s.pipeline_success_rate == pytest.approx(1.0) for s in summaries)
+    assert all(s.verdict_accuracy is None for s in summaries)

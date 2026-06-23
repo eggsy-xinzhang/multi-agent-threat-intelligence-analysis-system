@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from app.models import InvestigationResult, SourceStatus
+from app.models import InvestigationResult, InvestigationStatus, SourceStatus
 
 _ACTIVE = {SourceStatus.queried.value, SourceStatus.failed.value}
 
@@ -66,6 +66,9 @@ def compute_case_metrics(
             error=error,
         )
 
+    # A result with status != completed (e.g. B0 controlled failure) is not a success.
+    pipeline_success = result.status == InvestigationStatus.completed
+
     query_count = sum(1 for log in result.logs if log.action in _ACTIVE)
 
     reached: set[str] = {log.component for log in result.logs if log.action in _ACTIVE}
@@ -81,7 +84,7 @@ def compute_case_metrics(
     return CaseMetrics(
         case_id=case["id"],
         indicator=case["indicator"],
-        pipeline_success=True,
+        pipeline_success=pipeline_success,
         query_count=query_count,
         source_coverage=source_coverage,
         pivot_fired=pivot_fired,

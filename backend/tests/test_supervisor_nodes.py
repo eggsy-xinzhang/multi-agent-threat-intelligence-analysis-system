@@ -7,10 +7,28 @@ from langgraph.graph import END
 
 from app.agents.executor import make_executor_node
 from app.agents.orchestrator import make_orchestrator_node, route_from_orchestrator
-from app.agents.reasoning import make_reasoning_node
+from app.agents.reasoning import _validate_reasoning_output, make_reasoning_node
 from app.agents.state import OrchestratorPhase, SupervisorState, make_initial_state
+from app.core.config import AppConfig, LLMConfig, LoggingConfig, ReasoningConfig
 from app.models import Evidence, IndicatorType, Source
 from app.osint.registry import SourceConfig, SourcePlan
+
+
+def _reasoning_cfg(mode: str = "rule") -> AppConfig:
+    return AppConfig(
+        llm=LLMConfig(
+            model="openai/fake-model",
+            api_base="https://example.test/v1",
+            api_key_env="UNUSED",
+            api_key="fake",
+            temperature=0.0,
+            max_tokens=100,
+            timeout_seconds=5,
+            response_format=None,
+        ),
+        reasoning=ReasoningConfig(mode=mode),  # type: ignore[arg-type]
+        logging=LoggingConfig(log_llm_metadata=True),
+    )
 
 
 def _base_state() -> SupervisorState:
@@ -429,3 +447,274 @@ class TestReasoning:
 
         # Must complete without raising despite all tool paths exploding.
         make_reasoning_node(tmp_db_store)(_two_successful())
+
+    # ------------------------------------------------------------------
+    # LLM mode tests (T5)
+    # ------------------------------------------------------------------
+
+    def _fake_llm_result(self, data: dict):
+        class R:
+            def __init__(self, d: dict) -> None:
+                self.data = d
+                self.model = "fake-model"
+                self.latency_ms = 10.0
+                self.prompt_tokens = 5
+                self.completion_tokens = 9
+        return R(data)
+
+    def test_reasoning_rule_mode_preserves_l2a_behavior(self, monkeypatch, tmp_db_store):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="rule"))
+        result = make_reasoning_node(tmp_db_store)(_two_successful())
+        assert result["stop_signal"] is True
+        assert result["gaps"] == []
+        assert result["rationale"].startswith("sufficient")
+
+    def test_reasoning_llm_mode_sets_gaps_and_rationale(self, monkeypatch, tmp_db_store):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: self._fake_llm_result({
+                "gaps": ["WHOIS unavailable"],
+                "recommended_next": ["retry_whois"],
+                "rationale": "WHOIS failed; DNS exists.",
+            }),
+        )
+        state = _r_state(
+            evidence_count=2,
+            evidence_summaries=[_DNS_OK_SUMMARY, _WHOIS_ERR_SUMMARY],
+            executor_report={"local_pivot_performed": False},
+        )
+        result = make_reasoning_node(tmp_db_store)(state)
+
+        assert result["gaps"] == ["WHOIS unavailable"]
+        assert result["recommended_next"] == ["retry_whois"]
+        assert result["rationale"] == "WHOIS failed; DNS exists."
+        # gaps is non-empty → stop_signal must be False even though evidence_count==2
+        assert result["stop_signal"] is False
+
+    def test_reasoning_llm_cannot_set_stop_signal_directly(self, monkeypatch, tmp_db_store):
+        # LLM output includes stop_signal and confidence (extra fields) →
+        # validation fails → fallback to rule → rule computes stop_signal deterministically.
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: self._fake_llm_result({
+                "gaps": [],
+                "recommended_next": [],
+                "rationale": "looks sufficient",
+                "stop_signal": False,   # extra field → must be rejected
+                "confidence": 0.99,     # extra field → must be rejected
+            }),
+        )
+        result = make_reasoning_node(tmp_db_store)(_two_successful())
+
+        # Falls back to rule: evidence_count=2, gaps=[] → stop_signal=True
+        assert result["stop_signal"] is True
+        assert "confidence" not in result
+        fallback_logs = [
+            l for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning" and l.action == "llm_fallback"
+        ]
+        assert fallback_logs
+
+    def test_reasoning_llm_invalid_json_falls_back_to_rule(self, monkeypatch, tmp_db_store):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        from app.core.llm import LLMOutputError
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: (_ for _ in ()).throw(
+                LLMOutputError("LLM response must be a valid JSON object")
+            ),
+        )
+        result = make_reasoning_node(tmp_db_store)(_dns_error())
+
+        assert "DNS failed — pivot blocked" in result["gaps"]
+        fallback_logs = [
+            l for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning" and l.action == "llm_fallback"
+        ]
+        assert fallback_logs
+        import json as _json
+        assert "JSON" in _json.loads(fallback_logs[0].detail)["reason"]
+
+    def test_reasoning_llm_transport_error_falls_back(self, monkeypatch, tmp_db_store):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        from app.core.llm import LLMCallError
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: (_ for _ in ()).throw(
+                LLMCallError("litellm.completion failed: timeout")
+            ),
+        )
+        result = make_reasoning_node(tmp_db_store)(_dns_error())   # must not raise
+
+        assert "DNS failed — pivot blocked" in result["gaps"]
+        fallback_logs = [
+            l for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning" and l.action == "llm_fallback"
+        ]
+        assert fallback_logs
+        import json as _json
+        assert "timeout" in _json.loads(fallback_logs[0].detail)["reason"]
+
+    def test_reasoning_llm_missing_required_field_falls_back(self, monkeypatch, tmp_db_store):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: self._fake_llm_result({
+                "gaps": [], "rationale": "missing recommended_next",
+            }),
+        )
+        result = make_reasoning_node(tmp_db_store)(_dns_error())
+
+        assert "DNS failed — pivot blocked" in result["gaps"]
+        assert any(
+            l.action == "llm_fallback"
+            for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning"
+        )
+
+    def test_reasoning_llm_wrong_field_type_falls_back(self, monkeypatch, tmp_db_store):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: self._fake_llm_result({
+                "gaps": "none",   # string, not list
+                "recommended_next": [],
+                "rationale": "bad type",
+            }),
+        )
+        result = make_reasoning_node(tmp_db_store)(_dns_error())
+
+        assert "DNS failed — pivot blocked" in result["gaps"]
+        assert any(
+            l.action == "llm_fallback"
+            for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning"
+        )
+
+    def test_reasoning_llm_success_writes_metadata_log(self, monkeypatch, tmp_db_store):
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: self._fake_llm_result({
+                "gaps": [], "recommended_next": [], "rationale": "sufficient evidence.",
+            }),
+        )
+        make_reasoning_node(tmp_db_store)(_two_successful())
+
+        meta_logs = [
+            l for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning" and l.action == "llm_metadata"
+        ]
+        assert meta_logs
+        import json as _json
+        detail = _json.loads(meta_logs[0].detail)
+        assert detail["model"] == "fake-model"
+        assert "latency_ms" in detail
+
+    def test_reasoning_llm_success_preserves_llm_rationale_when_no_gaps(
+        self, monkeypatch, tmp_db_store
+    ):
+        llm_rationale = "DNS and WHOIS evidence are enough to stop investigating."
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: self._fake_llm_result({
+                "gaps": [], "recommended_next": [], "rationale": llm_rationale,
+            }),
+        )
+        result = make_reasoning_node(tmp_db_store)(_two_successful())
+
+        assert result["stop_signal"] is True
+        assert result["rationale"] == llm_rationale
+
+        import json as _json
+        assess_logs = [
+            l for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning" and l.action == "assess"
+        ]
+        assert assess_logs
+        assert assess_logs[-1].detail == llm_rationale
+
+    def test_reasoning_llm_mode_reads_no_db_evidence(self, monkeypatch, tmp_db_store):
+        # Behavioral guard in LLM mode: if Reasoning reads the DB, test explodes.
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: self._fake_llm_result({
+                "gaps": [], "recommended_next": [], "rationale": "ok",
+            }),
+        )
+        boom = lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("Reasoning read the DB in LLM mode")
+        )
+        monkeypatch.setattr(tmp_db_store, "get_evidence", boom)
+        monkeypatch.setattr(tmp_db_store, "get_investigation", boom)
+
+        make_reasoning_node(tmp_db_store)(_two_successful())   # must not raise
+
+
+# ---------------------------------------------------------------------------
+# _validate_reasoning_output unit tests (T8 boundary guard)
+# ---------------------------------------------------------------------------
+
+class TestValidateReasoningOutput:
+
+    def test_accepts_valid_output(self):
+        gaps, rec, rat = _validate_reasoning_output({
+            "gaps": ["WHOIS unavailable"],
+            "recommended_next": ["retry_whois"],
+            "rationale": "DNS ok, WHOIS failed.",
+        })
+        assert gaps == ["WHOIS unavailable"]
+        assert rec == ["retry_whois"]
+        assert "WHOIS" in rat
+
+    def test_accepts_empty_lists(self):
+        gaps, rec, rat = _validate_reasoning_output({
+            "gaps": [], "recommended_next": [], "rationale": "all good",
+        })
+        assert gaps == []
+
+    def test_rejects_extra_stop_signal(self):
+        with pytest.raises(ValueError, match="unsupported fields"):
+            _validate_reasoning_output({
+                "gaps": [], "recommended_next": [], "rationale": "x",
+                "stop_signal": True,
+            })
+
+    def test_rejects_extra_confidence(self):
+        with pytest.raises(ValueError, match="unsupported fields"):
+            _validate_reasoning_output({
+                "gaps": [], "recommended_next": [], "rationale": "x",
+                "confidence": 0.99,
+            })
+
+    def test_rejects_missing_recommended_next(self):
+        with pytest.raises(ValueError, match="recommended_next"):
+            _validate_reasoning_output({
+                "gaps": [], "rationale": "missing recommended_next",
+            })
+
+    def test_rejects_gaps_as_string(self):
+        with pytest.raises(ValueError, match="gaps"):
+            _validate_reasoning_output({
+                "gaps": "none", "recommended_next": [], "rationale": "bad type",
+            })
+
+    def test_rejects_empty_rationale(self):
+        with pytest.raises(ValueError, match="rationale"):
+            _validate_reasoning_output({
+                "gaps": [], "recommended_next": [], "rationale": "  ",
+            })

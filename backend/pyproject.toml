@@ -12,6 +12,8 @@ dependencies = [
     "python-whois",
     "ipwhois",
     "langgraph>=0.2",
+    "litellm>=1.89.3",
+    "python-dotenv>=1.2.2",
 ]
 
 [dependency-groups]

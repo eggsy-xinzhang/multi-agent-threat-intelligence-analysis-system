@@ -121,3 +121,4 @@ cd frontend && npm run typecheck
 - Preserve label-leakage awareness when creating datasets or evaluation logic.
 - Keep reports deterministic for STIX/TLP/severity formatting; LLM may draft content, not schema guarantees.
 - Before declaring work complete, verify what can be verified and name anything still TODO.
+- Every prompt that requests structured LLM output must include: (1) explicit field type annotations (`list[str]`, not just the field name), (2) a minimal example JSON showing the exact expected shape, and (3) empty-value conventions (`[]` not null or omitted). This applies to B0, Reasoning, and any future LLM call point. The validation schema stays strict; the prompt is what must match it. Prompt text lives in code, not in design docs.

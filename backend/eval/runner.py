@@ -1,13 +1,14 @@
 """Eval runner for OSINT agent baselines.
 
 Usage (from backend/):
-    uv run python -m eval.runner
+    uv run python -m eval.runner --dataset eval/data/smoke.json --runner b0
     uv run python -m eval.runner --dataset eval/data/smoke.json --runner b1
-    uv run python -m eval.runner --dataset eval/data/smoke.json --output eval/results/
+    uv run python -m eval.runner --dataset eval/data/smoke.json --runner system
 
-Runner registry:
-    Only "b1" (run_fixed_pipeline) is available in L1.5.
-    B0 and system runner slots are reserved as commented entries below.
+Runner registry (as of L2b):
+    b0     — run_single_llm_baseline: single LLM call over the raw indicator, no OSINT fetch
+    b1     — run_fixed_pipeline: multi-source fixed pipeline (B1 frozen baseline)
+    system — run_supervisor_system: full LangGraph supervisor loop
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.agents.graph import run_supervisor_system
+from app.baselines.b0 import run_single_llm_baseline
 from app.models import IndicatorType, InvestigationResult
 from app.osint.registry import SourceRegistry
 from app.service import run_fixed_pipeline
@@ -31,9 +33,9 @@ from eval.dataset import DatasetCase, load_dataset
 from eval.metrics import CaseMetrics, compute_case_metrics
 
 RUNNERS: dict[str, Callable[..., InvestigationResult]] = {
+    "b0": run_single_llm_baseline,       # added in L2b
     "b1": run_fixed_pipeline,
-    "system": run_supervisor_system,     # added in L2a
-    # "b0": run_single_llm_baseline,    # added in L2b — backend/app/baselines/b0.py
+    "system": run_supervisor_system,
 }
 
 _DATASET_DEFAULT = Path(__file__).parent / "data" / "smoke.json"
