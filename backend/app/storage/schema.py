@@ -20,6 +20,8 @@ class InvestigationRow(Base):
     type: Mapped[str] = mapped_column(String)
     status: Mapped[str] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime)
+    iterations: Mapped[int] = mapped_column(Integer, default=0)
+    stop_reason: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class EvidenceRow(Base):

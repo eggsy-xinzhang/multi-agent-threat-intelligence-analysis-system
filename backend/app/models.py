@@ -53,6 +53,15 @@ class InvestigationStatus(str, Enum):
     uncertain = "uncertain"
 
 
+class StopReason(str, Enum):
+    sufficient        = "sufficient"         # Reasoning judged evidence enough
+    no_further_leads  = "no_further_leads"   # not sufficient, no strategic lead to pursue (L2a terminal)
+    max_iterations    = "max_iterations"     # safety guard
+    no_new_evidence   = "no_new_evidence"    # RESERVED for L4
+    source_exhausted  = "source_exhausted"   # RESERVED for L4
+    error             = "error"              # RESERVED for L4 (unrecoverable failure)
+
+
 class SourceStatus(str, Enum):
     """Per-source outcome recorded on agent_logs.action by the fixed pipeline."""
 
@@ -101,6 +110,13 @@ class InvestigationState(BaseModel):
     logs: list[AgentLog] = Field(default_factory=list)
 
 
+class ReasoningResult(BaseModel):
+    gaps: list[str] = Field(default_factory=list)
+    recommended_next: list[str] = Field(default_factory=list)
+    stop_signal: bool = False
+    rationale: str = ""
+
+
 class InvestigationResult(BaseModel):
     """Completed investigation snapshot returned to the caller."""
 
@@ -110,6 +126,8 @@ class InvestigationResult(BaseModel):
     status: InvestigationStatus
     evidence: list[Evidence]
     logs: list[AgentLog]
+    iterations: int = 0
+    stop_reason: str | None = None
 
 
 class SourcePlan(BaseModel):

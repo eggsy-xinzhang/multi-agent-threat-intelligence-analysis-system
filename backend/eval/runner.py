@@ -1,0 +1,266 @@
+"""Eval runner for OSINT agent baselines.
+
+Usage (from backend/):
+    uv run python -m eval.runner
+    uv run python -m eval.runner --dataset eval/data/smoke.json --runner b1
+    uv run python -m eval.runner --dataset eval/data/smoke.json --output eval/results/
+
+Runner registry:
+    Only "b1" (run_fixed_pipeline) is available in L1.5.
+    B0 and system runner slots are reserved as commented entries below.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from app.agents.graph import run_supervisor_system
+from app.models import IndicatorType, InvestigationResult
+from app.osint.registry import SourceRegistry
+from app.service import run_fixed_pipeline
+from app.storage.db import build_engine, make_session_factory
+from app.storage.repository import SqliteStore
+from eval.dataset import DatasetCase, load_dataset
+from eval.metrics import CaseMetrics, compute_case_metrics
+
+RUNNERS: dict[str, Callable[..., InvestigationResult]] = {
+    "b1": run_fixed_pipeline,
+    "system": run_supervisor_system,     # added in L2a
+    # "b0": run_single_llm_baseline,    # added in L2b — backend/app/baselines/b0.py
+}
+
+_DATASET_DEFAULT = Path(__file__).parent / "data" / "smoke.json"
+# Default eval DB — never writes to backend/osint.db.
+EVAL_DB_DEFAULT = Path(__file__).parent / "results" / "eval_runs.db"
+
+_registry = SourceRegistry()
+
+
+@dataclass
+class EvalSummary:
+    runner: str
+    dataset_path: str
+    splits_used: list[str]
+    case_count: int
+    cases: list[CaseMetrics]
+    pipeline_success_rate: float
+    mean_query_count: float
+    mean_source_coverage: float
+    pivot_fired_rate: float | None  # None when no pivot_required cases in dataset
+    mean_latency_ms: float | None
+    verdict_accuracy: None  # always None for B1 (verdict always unknown)
+
+
+def run_eval(
+    dataset_path: Path | str = _DATASET_DEFAULT,
+    runner_name: str = "b1",
+    splits: set[str] | None = None,
+    output_dir: Path | None = None,
+    eval_db_url: str | None = None,
+) -> EvalSummary:
+    """Run evaluation over dataset cases and return an EvalSummary.
+
+    Args:
+        dataset_path: Path to a JSON dataset file. Defaults to smoke.json.
+        runner_name: Key in RUNNERS. Raises ValueError if not registered.
+        splits: Split filter forwarded to load_dataset. None → {"smoke"}.
+        output_dir: If set, writes {runner}_{timestamp}.json and .csv here.
+        eval_db_url: SQLAlchemy URL for the eval DB. Defaults to EVAL_DB_DEFAULT
+            (never writes to backend/osint.db).
+    """
+    if runner_name not in RUNNERS:
+        raise ValueError(
+            f"runner {runner_name!r} not registered; available: {sorted(RUNNERS)}"
+        )
+    runner_fn = RUNNERS[runner_name]
+    actual_splits = splits if splits is not None else {"smoke"}
+
+    if eval_db_url is None:
+        EVAL_DB_DEFAULT.parent.mkdir(parents=True, exist_ok=True)
+    engine = build_engine(eval_db_url or f"sqlite:///{EVAL_DB_DEFAULT}")
+    session_factory = make_session_factory(engine)
+
+    cases_data = load_dataset(dataset_path, splits=splits)
+    case_metrics = [
+        _run_one_case(case, runner_fn, _enabled_source_count(case["type"]), session_factory)
+        for case in cases_data
+    ]
+
+    summary = _build_summary(
+        runner=runner_name,
+        dataset_path=str(dataset_path),
+        splits_used=sorted(actual_splits),
+        cases=case_metrics,
+    )
+
+    if output_dir is not None:
+        _write_output(summary, Path(output_dir))
+
+    return summary
+
+
+def _enabled_source_count(indicator_type_str: str) -> int:
+    """Count enabled sources for this indicator type from the registry."""
+    ind_type = IndicatorType(indicator_type_str)
+    return sum(
+        1 for s in _registry.plan_for(ind_type).sources
+        if _registry.config_for(s).enabled
+    )
+
+
+def _run_one_case(
+    case: DatasetCase,
+    runner_fn: Callable[..., InvestigationResult],
+    enabled_source_count: int,
+    session_factory: Callable,
+) -> CaseMetrics:
+    error: str | None = None
+    result: InvestigationResult | None = None
+    start = time.monotonic()
+    session = session_factory()
+    store = SqliteStore(session)
+    try:
+        result = runner_fn(case["indicator"], store=store)
+    except Exception as exc:
+        error = str(exc)
+    finally:
+        session.close()
+    latency_ms = (time.monotonic() - start) * 1000
+    return compute_case_metrics(
+        result, case, enabled_source_count, error=error, latency_ms=latency_ms
+    )
+
+
+def _build_summary(
+    runner: str,
+    dataset_path: str,
+    splits_used: list[str],
+    cases: list[CaseMetrics],
+) -> EvalSummary:
+    n = len(cases)
+    if n == 0:
+        return EvalSummary(
+            runner=runner,
+            dataset_path=dataset_path,
+            splits_used=splits_used,
+            case_count=0,
+            cases=[],
+            pipeline_success_rate=0.0,
+            mean_query_count=0.0,
+            mean_source_coverage=0.0,
+            pivot_fired_rate=None,
+            mean_latency_ms=None,
+            verdict_accuracy=None,
+        )
+
+    pipeline_success_rate = sum(1 for c in cases if c.pipeline_success) / n
+    mean_query_count = sum(c.query_count for c in cases) / n
+    mean_source_coverage = sum(c.source_coverage for c in cases) / n
+
+    pivot_cases = [c for c in cases if c.pivot_fired is not None]
+    pivot_fired_rate: float | None = (
+        sum(1 for c in pivot_cases if c.pivot_fired is True) / len(pivot_cases)
+        if pivot_cases
+        else None
+    )
+
+    timed = [c.latency_ms for c in cases if c.latency_ms is not None]
+    mean_latency_ms: float | None = sum(timed) / len(timed) if timed else None
+
+    return EvalSummary(
+        runner=runner,
+        dataset_path=dataset_path,
+        splits_used=splits_used,
+        case_count=n,
+        cases=cases,
+        pipeline_success_rate=pipeline_success_rate,
+        mean_query_count=mean_query_count,
+        mean_source_coverage=mean_source_coverage,
+        pivot_fired_rate=pivot_fired_rate,
+        mean_latency_ms=mean_latency_ms,
+        verdict_accuracy=None,
+    )
+
+
+def _write_output(summary: EvalSummary, output_dir: Path) -> tuple[Path, Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    stem = f"{summary.runner}_{ts}"
+
+    json_path = output_dir / f"{stem}.json"
+    json_path.write_text(
+        json.dumps(asdict(summary), indent=2, default=str), encoding="utf-8"
+    )
+
+    csv_path = output_dir / f"{stem}.csv"
+    if summary.cases:
+        fieldnames = list(asdict(summary.cases[0]).keys())
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            for c in summary.cases:
+                writer.writerow(asdict(c))
+    else:
+        csv_path.write_text("", encoding="utf-8")
+
+    return json_path, csv_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run OSINT eval over a smoke/dev dataset.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--dataset", type=Path, default=_DATASET_DEFAULT,
+        help="dataset JSON file",
+    )
+    parser.add_argument(
+        "--runner", default="b1", choices=sorted(RUNNERS),
+        help="runner to use",
+    )
+    parser.add_argument(
+        "--splits", default="smoke",
+        help="comma-separated split names (default: smoke)",
+    )
+    parser.add_argument(
+        "--output", type=Path, default=None,
+        help="output directory for JSON/CSV results",
+    )
+    parser.add_argument(
+        "--eval-db", default=None,
+        help="SQLAlchemy URL for the eval DB (default: eval/results/eval_runs.db)",
+    )
+    args = parser.parse_args()
+
+    splits = {s.strip() for s in args.splits.split(",")}
+    summary = run_eval(
+        dataset_path=args.dataset,
+        runner_name=args.runner,
+        splits=splits,
+        output_dir=args.output,
+        eval_db_url=args.eval_db,
+    )
+
+    print(f"\n=== Eval: {summary.runner}  |  {summary.case_count} cases  |  splits={summary.splits_used} ===")
+    print(f"  pipeline_success_rate : {summary.pipeline_success_rate:.1%}")
+    print(f"  mean_query_count      : {summary.mean_query_count:.1f}")
+    print(f"  mean_source_coverage  : {summary.mean_source_coverage:.1%}")
+    if summary.pivot_fired_rate is not None:
+        print(f"  pivot_fired_rate      : {summary.pivot_fired_rate:.1%}")
+    if summary.mean_latency_ms is not None:
+        print(f"  mean_latency_ms       : {summary.mean_latency_ms:.0f} ms")
+    print(f"  verdict_accuracy      : {summary.verdict_accuracy!r}  (B1: always null)")
+    if args.output:
+        print(f"  results written to    : {args.output}/")
+
+
+if __name__ == "__main__":
+    main()

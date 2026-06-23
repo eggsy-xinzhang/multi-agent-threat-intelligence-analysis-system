@@ -1,0 +1,355 @@
+"""Tests for eval.runner.run_eval — originally written red in T1.5-4.
+
+All tests mock RUNNERS with a fake that returns pre-built InvestigationResults
+so no real pipeline / network calls are made.
+
+Enabled source counts (from real sources.yaml, precomputed once):
+  domain: dns + whois = 2
+  ip:     dns + whois = 2
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from app.models import (
+    AgentLog,
+    Evidence,
+    IndicatorType,
+    InvestigationResult,
+    InvestigationStatus,
+    Source,
+    SourceStatus,
+    Verdict,
+)
+from app.agents.graph import run_supervisor_system
+from eval.runner import RUNNERS, EvalSummary, run_eval  # fails until T1.5-4 implementation
+
+
+# ---------------------------------------------------------------------------
+# Factories
+# ---------------------------------------------------------------------------
+
+
+def _log(component: str, action: str, step: int) -> AgentLog:
+    return AgentLog(investigation_id="x", step=step, component=component, action=action, detail="")
+
+
+def _ev(source: Source, derived_from: str | None = None) -> Evidence:
+    return Evidence(investigation_id="x", source=source, derived_from=derived_from)
+
+
+def _domain_result(indicator: str = "example.com") -> InvestigationResult:
+    """Simulates a successful domain investigation with pivot.
+
+    query_count = 4 (dns queried + whois queried + dns failed on pivot + whois queried on pivot)
+    distinct sources queried/failed = {dns, whois} → source_coverage = 2/2 = 1.0
+    pivot_fired = True (2 evidence have derived_from == indicator)
+    """
+    q, f, s = SourceStatus.queried.value, SourceStatus.failed.value, SourceStatus.skipped.value
+    return InvestigationResult(
+        id="inv-domain",
+        indicator=indicator,
+        type=IndicatorType.domain,
+        status=InvestigationStatus.completed,
+        evidence=[
+            _ev(Source.dns),
+            _ev(Source.whois),
+            _ev(Source.dns, derived_from=indicator),
+            _ev(Source.whois, derived_from=indicator),
+        ],
+        logs=[
+            _log("dns", q, 1),
+            _log("whois", q, 2),
+            _log("urlhaus", s, 3),
+            _log("dns", f, 4),
+            _log("whois", q, 5),
+            _log("abuseipdb", s, 6),
+        ],
+    )
+
+
+def _ip_result(indicator: str = "1.1.1.1") -> InvestigationResult:
+    """Simulates a successful IP investigation (no pivot).
+
+    query_count = 2 (dns + whois queried)
+    source_coverage = 2/2 = 1.0
+    pivot_fired = None (pivot_required=False)
+    """
+    q, s = SourceStatus.queried.value, SourceStatus.skipped.value
+    return InvestigationResult(
+        id="inv-ip",
+        indicator=indicator,
+        type=IndicatorType.ip,
+        status=InvestigationStatus.completed,
+        evidence=[_ev(Source.dns), _ev(Source.whois)],
+        logs=[
+            _log("dns", q, 1),
+            _log("whois", q, 2),
+            _log("abuseipdb", s, 3),
+        ],
+    )
+
+
+def _fake_runner(indicator: str, store: object = None) -> InvestigationResult:
+    """Returns a canned result based on indicator type."""
+    try:
+        import ipaddress
+        ipaddress.ip_address(indicator)
+        return _ip_result(indicator)
+    except ValueError:
+        return _domain_result(indicator)
+
+
+# Two-case inline dataset for most tests (no real smoke.json needed).
+_TWO_CASES = [
+    {
+        "id": "t-001",
+        "indicator": "example.com",
+        "type": "domain",
+        "split": "smoke",
+        "label": "benign",
+        "pivot_required": True,
+        "expected_sources": ["dns", "whois"],
+        "notes": "",
+    },
+    {
+        "id": "t-002",
+        "indicator": "1.1.1.1",
+        "type": "ip",
+        "split": "smoke",
+        "label": "benign",
+        "pivot_required": False,
+        "expected_sources": ["dns", "whois"],
+        "notes": "",
+    },
+]
+
+
+def _write_dataset(tmp_path: Path, cases: list[dict] = _TWO_CASES) -> Path:
+    p = tmp_path / "test_dataset.json"
+    p.write_text(__import__("json").dumps(cases), encoding="utf-8")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# RUNNERS registry contract
+# ---------------------------------------------------------------------------
+
+
+def test_b1_is_in_runners() -> None:
+    assert "b1" in RUNNERS
+
+
+def test_b0_not_in_runners() -> None:
+    assert "b0" not in RUNNERS, "B0 must not exist as a stub before L2b"
+
+
+def test_system_in_runners() -> None:
+    assert "system" in RUNNERS
+    assert RUNNERS["system"] is run_supervisor_system
+
+
+# ---------------------------------------------------------------------------
+# Happy path
+# ---------------------------------------------------------------------------
+
+
+def test_run_eval_returns_eval_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path), runner_name="b1")
+    assert isinstance(summary, EvalSummary)
+
+
+def test_run_eval_case_count_matches_dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    assert summary.case_count == 2
+
+
+def test_run_eval_case_ids_preserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    ids = {c.case_id for c in summary.cases}
+    assert ids == {"t-001", "t-002"}
+
+
+def test_run_eval_timing_is_populated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    assert all(c.latency_ms is not None and c.latency_ms >= 0 for c in summary.cases)
+
+
+# ---------------------------------------------------------------------------
+# Unknown runner raises early
+# ---------------------------------------------------------------------------
+
+
+def test_run_eval_unknown_runner_raises(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="not registered"):
+        run_eval(_write_dataset(tmp_path), runner_name="b0")
+
+
+# ---------------------------------------------------------------------------
+# Metric aggregation
+# ---------------------------------------------------------------------------
+
+
+def test_run_eval_pipeline_success_rate_all_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    assert summary.pipeline_success_rate == pytest.approx(1.0)
+
+
+def test_run_eval_partial_failure_reduces_success_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crashing_runner(indicator: str, store: object = None) -> InvestigationResult:
+        if indicator == "crash.example":
+            raise RuntimeError("network timeout")
+        return _ip_result(indicator)
+
+    cases = [
+        {**_TWO_CASES[0], "id": "t-crash", "indicator": "crash.example"},
+        _TWO_CASES[1],
+    ]
+    monkeypatch.setitem(RUNNERS, "b1", crashing_runner)
+
+    summary = run_eval(_write_dataset(tmp_path, cases))
+
+    assert summary.pipeline_success_rate == pytest.approx(0.5)
+    failed = next(c for c in summary.cases if c.case_id == "t-crash")
+    assert failed.pipeline_success is False
+    assert failed.error == "network timeout"
+    assert failed.latency_ms is not None
+
+
+def test_run_eval_mean_query_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # domain: 4 queried/failed; ip: 2 queried/failed → mean = (4+2)/2 = 3.0
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    assert summary.mean_query_count == pytest.approx(3.0)
+
+
+def test_run_eval_mean_source_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # both domain and ip have coverage 2/2 = 1.0 → mean = 1.0
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    assert summary.mean_source_coverage == pytest.approx(1.0)
+
+
+def test_run_eval_pivot_fired_rate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # domain case has pivot_required=True and pivot fires → rate = 1/1 = 1.0
+    # ip case has pivot_required=False → excluded from denominator
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    assert summary.pivot_fired_rate == pytest.approx(1.0)
+
+
+def test_run_eval_pivot_fired_rate_none_when_no_pivot_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Dataset with only IP cases (pivot_required=False) → pivot_fired_rate = None
+    ip_only = [_TWO_CASES[1]]  # only the IP case
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path, ip_only))
+    assert summary.pivot_fired_rate is None
+
+
+def test_run_eval_verdict_accuracy_always_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path))
+    assert summary.verdict_accuracy is None
+    assert all(c.verdict_accuracy is None for c in summary.cases)
+
+
+def test_run_eval_empty_dataset_returns_zero_case_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dev_only = [{**_TWO_CASES[0], "split": "dev"}]
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+
+    summary = run_eval(_write_dataset(tmp_path, dev_only), splits={"smoke"})
+
+    assert summary.case_count == 0
+    assert summary.cases == []
+    assert summary.pipeline_success_rate == 0.0
+    assert summary.mean_query_count == 0.0
+    assert summary.mean_source_coverage == 0.0
+    assert summary.pivot_fired_rate is None
+    assert summary.mean_latency_ms is None
+
+
+# ---------------------------------------------------------------------------
+# File output
+# ---------------------------------------------------------------------------
+
+
+def test_run_eval_writes_json_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    out = tmp_path / "results"
+    run_eval(_write_dataset(tmp_path), output_dir=out)
+    json_files = list(out.glob("*.json"))
+    assert len(json_files) == 1
+    data = json.loads(json_files[0].read_text())
+    assert data["runner"] == "b1"
+    assert data["case_count"] == 2
+    assert data["verdict_accuracy"] is None
+    assert len(data["cases"]) == 2
+
+
+def test_run_eval_writes_csv_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    out = tmp_path / "results"
+    run_eval(_write_dataset(tmp_path), output_dir=out)
+    csv_files = list(out.glob("*.csv"))
+    assert len(csv_files) == 1
+    rows = csv_files[0].read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 3  # header + 2 data rows
+
+
+def test_run_eval_no_output_without_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
+    results_dir = tmp_path / "results"
+    run_eval(_write_dataset(tmp_path))  # output_dir=None
+    # runner must not create the results directory when output_dir is not given
+    assert not results_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# System runner end-to-end (T7b)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("no_default_db")
+def test_eval_runner_system(tmp_path: Path, mock_fetchers) -> None:
+    dataset = tmp_path / "smoke.json"
+    dataset.write_text(json.dumps([
+        {"id": "s-001", "indicator": "example.com", "type": "domain", "split": "smoke",
+         "label": "benign", "pivot_required": True,
+         "expected_sources": ["dns", "whois"], "notes": ""},
+        {"id": "s-002", "indicator": "8.8.8.8", "type": "ip", "split": "smoke",
+         "label": "benign", "pivot_required": False,
+         "expected_sources": ["dns", "whois"], "notes": ""},
+    ]), encoding="utf-8")
+
+    summary = run_eval(
+        dataset_path=dataset,
+        runner_name="system",
+        splits={"smoke"},
+        eval_db_url=f"sqlite:///{tmp_path}/eval.db",
+    )
+
+    assert summary.runner == "system"
+    assert summary.case_count == 2
+    assert summary.pipeline_success_rate == pytest.approx(1.0)
+    assert summary.verdict_accuracy is None

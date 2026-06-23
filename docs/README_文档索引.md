@@ -38,6 +38,7 @@
 > 主报告前端从 L0 起逐层成形（**不拖到 L5**）；评估埋点从 L2 起持续记；LLM 一律走 `core/llm.py`，确定性逻辑（停止/评分/schema）不走 LLM。
 
 ### L0 — 端到端产品骨架
+
 - **目标**：最小完整 investigation 跑通。
 - **DoD**：FastAPI 收 IOC｜DNS fetcher 返回 evidence｜SQLite 写 `investigations/evidence/agent_logs`｜React 最简报告页显示 indicator/DNS evidence/log｜type check 通过。
 - **预留**：5 表最小字段、`InvestigationState`、`Fetcher` interface、`Store` repository、`InvestigationResult`、前端 report layout。（`evidence.id` 从此稳定）
@@ -50,6 +51,7 @@
 - **不要做**：agent 动态选源、LLM 判断停止。
 
 ### L1.5 — 评估脚手架 v0
+
 - **目标**：早期回归 + baseline runner。
 - **DoD**：smoke dataset 10–20｜eval runner 可跑 B1｜输出 accuracy/query_count/source_coverage/latency｜结果存 JSON/CSV。
 - **预留**：B0/system runner slot、metric collector、`pivot_required` 标记、**dev/holdout 切分策略（防泄漏）此时定**。eval runner 可断点续跑/缓存。

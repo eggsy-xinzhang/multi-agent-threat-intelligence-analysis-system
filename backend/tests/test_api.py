@@ -74,14 +74,14 @@ def test_health(client: TestClient) -> None:
 
 
 def test_post_investigation_returns_201(client: TestClient) -> None:
-    with patch("app.service.FETCHERS", _MOCK_FETCHERS):
+    with patch("app.agents.executor.FETCHERS", _MOCK_FETCHERS):
         resp = client.post("/api/v1/investigations", json={"indicator": "example.com"})
 
     assert resp.status_code == 201
     data = resp.json()
     assert data["indicator"] == "example.com"
     assert data["status"] == "completed"
-    # L1: dns + whois for domain + dns + whois for pivot IP = 4 evidence
+    # system runner: dns+whois for domain + dns+whois for pivot IP = 4 evidence
     assert len(data["evidence"]) == 4
     sources = {ev["source"] for ev in data["evidence"]}
     assert "dns" in sources
@@ -108,7 +108,7 @@ def test_post_missing_body_returns_422(client: TestClient) -> None:
 
 
 def test_get_investigation_by_id(client: TestClient) -> None:
-    with patch("app.service.FETCHERS", _MOCK_FETCHERS):
+    with patch("app.agents.executor.FETCHERS", _MOCK_FETCHERS):
         post = client.post("/api/v1/investigations", json={"indicator": "example.com"})
 
     inv_id = post.json()["id"]
@@ -123,3 +123,13 @@ def test_get_investigation_by_id(client: TestClient) -> None:
 def test_get_investigation_not_found(client: TestClient) -> None:
     resp = client.get("/api/v1/investigations/no-such-id")
     assert resp.status_code == 404
+
+
+@pytest.mark.usefixtures("no_default_db")
+def test_post_investigation_has_new_fields(client: TestClient, mock_fetchers) -> None:
+    resp = client.post("/api/v1/investigations", json={"indicator": "example.com"})
+    assert resp.status_code == 201
+    data = resp.json()
+    assert "iterations" in data and "stop_reason" in data
+    assert data["iterations"] >= 1
+    assert data["stop_reason"] is not None

@@ -1,0 +1,122 @@
+[
+  {
+    "id": "smoke-001",
+    "indicator": "example.com",
+    "type": "domain",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "IANA reserved domain; stable A records; canonical regression anchor"
+  },
+  {
+    "id": "smoke-002",
+    "indicator": "google.com",
+    "type": "domain",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": ""
+  },
+  {
+    "id": "smoke-003",
+    "indicator": "cloudflare.com",
+    "type": "domain",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": ""
+  },
+  {
+    "id": "smoke-004",
+    "indicator": "github.com",
+    "type": "domain",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": ""
+  },
+  {
+    "id": "smoke-005",
+    "indicator": "wikipedia.org",
+    "type": "domain",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": ""
+  },
+  {
+    "id": "smoke-006",
+    "indicator": "amazon.com",
+    "type": "domain",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": ""
+  },
+  {
+    "id": "smoke-007",
+    "indicator": "1.1.1.1",
+    "type": "ip",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Cloudflare public DNS resolver; stable PTR and RDAP"
+  },
+  {
+    "id": "smoke-008",
+    "indicator": "8.8.8.8",
+    "type": "ip",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Google public DNS resolver"
+  },
+  {
+    "id": "smoke-009",
+    "indicator": "9.9.9.9",
+    "type": "ip",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Quad9 public DNS resolver"
+  },
+  {
+    "id": "smoke-010",
+    "indicator": "208.67.222.222",
+    "type": "ip",
+    "split": "smoke",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "OpenDNS public resolver"
+  },
+  {
+    "id": "smoke-011",
+    "indicator": "nxdomain-test.invalid",
+    "type": "domain",
+    "split": "smoke",
+    "label": "unknown",
+    "pivot_required": false,
+    "expected_sources": [],
+    "notes": "RFC 2606 .invalid TLD; guaranteed NXDOMAIN; tests DNS failure + no-pivot path"
+  },
+  {
+    "id": "smoke-012",
+    "indicator": "test.example",
+    "type": "domain",
+    "split": "smoke",
+    "label": "unknown",
+    "pivot_required": false,
+    "expected_sources": [],
+    "notes": "RFC 2606 .example TLD; NXDOMAIN; second NXDOMAIN case with different TLD structure"
+  }
+]

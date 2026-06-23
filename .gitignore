@@ -6,6 +6,7 @@ __pycache__/
 venv/
 .DS_Store
 *.log
+backend/eval/results/
 .claude/memory/
 CLAUDE.local.md
 *.db

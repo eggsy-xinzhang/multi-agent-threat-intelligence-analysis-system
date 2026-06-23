@@ -29,6 +29,10 @@ class Store(Protocol):
 
     def add_log(self, log: AgentLog) -> None: ...
 
+    def update_agent_result(
+        self, id: str, iterations: int, stop_reason: str | None, status: InvestigationStatus
+    ) -> None: ...
+
     def get_investigation(self, id: str) -> InvestigationResult | None: ...
 
     def get_evidence(self, investigation_id: str) -> list[Evidence]: ...
@@ -57,6 +61,16 @@ class SqliteStore:
     def update_status(self, id: str, status: InvestigationStatus) -> None:
         row = self._s.get(InvestigationRow, id)
         if row is not None:
+            row.status = status.value
+            self._s.commit()
+
+    def update_agent_result(
+        self, id: str, iterations: int, stop_reason: str | None, status: InvestigationStatus
+    ) -> None:
+        row = self._s.get(InvestigationRow, id)
+        if row is not None:
+            row.iterations = iterations
+            row.stop_reason = stop_reason
             row.status = status.value
             self._s.commit()
 
@@ -101,6 +115,8 @@ class SqliteStore:
             status=InvestigationStatus(row.status),
             evidence=self.get_evidence(id),
             logs=self.get_logs(id),
+            iterations=row.iterations,
+            stop_reason=row.stop_reason,
         )
 
     def get_evidence(self, investigation_id: str) -> list[Evidence]:

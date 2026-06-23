@@ -5,9 +5,11 @@ from app.models import (
     InvestigationResult,
     InvestigationState,
     InvestigationStatus,
+    ReasoningResult,
     Source,
     SourcePlan,
     SourceStatus,
+    StopReason,
     Verdict,
 )
 
@@ -64,6 +66,39 @@ def test_investigation_state_defaults() -> None:
     assert state.status == InvestigationStatus.running
     assert state.evidence == []
     assert state.logs == []
+
+
+def test_stop_reason_enum() -> None:
+    assert StopReason.sufficient.value == "sufficient"
+    assert StopReason.no_further_leads.value == "no_further_leads"
+    assert StopReason.max_iterations.value == "max_iterations"
+
+
+def test_reasoning_result_defaults() -> None:
+    r = ReasoningResult()
+    assert r.stop_signal is False
+    assert r.gaps == []
+    assert r.recommended_next == []
+    assert r.rationale == ""
+
+
+def test_investigation_result_new_fields() -> None:
+    result = InvestigationResult(
+        id="x", indicator="1.2.3.4", type=IndicatorType.ip,
+        status=InvestigationStatus.completed, evidence=[], logs=[],
+        iterations=2, stop_reason="sufficient",
+    )
+    assert result.iterations == 2
+    assert result.stop_reason == "sufficient"
+
+
+def test_investigation_result_new_fields_defaults() -> None:
+    result = InvestigationResult(
+        id="x", indicator="1.2.3.4", type=IndicatorType.ip,
+        status=InvestigationStatus.completed, evidence=[], logs=[],
+    )
+    assert result.iterations == 0
+    assert result.stop_reason is None
 
 
 def test_investigation_result() -> None:

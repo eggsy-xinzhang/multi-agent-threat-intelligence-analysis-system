@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from pathlib import Path
+
 from app.models import AgentLog, Evidence, IndicatorType, InvestigationStatus, Source
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore
@@ -103,6 +105,38 @@ def test_update_status(store: SqliteStore) -> None:
     result = store.get_investigation("inv-1")
     assert result is not None
     assert result.status == InvestigationStatus.completed
+
+
+def test_update_agent_result_roundtrip(tmp_path: Path) -> None:
+    session = make_session_factory(build_engine(f"sqlite:///{tmp_path}/t.db"))()
+    store = SqliteStore(session)
+    try:
+        store.create_investigation("i1", "1.2.3.4", IndicatorType.ip, InvestigationStatus.running)
+        store.update_agent_result("i1", iterations=2, stop_reason="sufficient",
+                                  status=InvestigationStatus.completed)
+        result = store.get_investigation("i1")
+        assert result is not None
+        assert result.iterations == 2
+        assert result.stop_reason == "sufficient"
+        assert result.status == InvestigationStatus.completed
+    finally:
+        session.close()
+
+
+def test_update_agent_result_stop_reason_none(tmp_path: Path) -> None:
+    session = make_session_factory(build_engine(f"sqlite:///{tmp_path}/t.db"))()
+    store = SqliteStore(session)
+    try:
+        store.create_investigation("i1", "example.com", IndicatorType.domain,
+                                   InvestigationStatus.running)
+        store.update_agent_result("i1", iterations=1, stop_reason=None,
+                                  status=InvestigationStatus.uncertain)
+        result = store.get_investigation("i1")
+        assert result is not None
+        assert result.stop_reason is None
+        assert result.iterations == 1
+    finally:
+        session.close()
 
 
 def test_get_investigation_includes_evidence_and_logs(store: SqliteStore) -> None:
