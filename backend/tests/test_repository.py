@@ -55,6 +55,24 @@ def test_add_and_get_evidence(store: SqliteStore) -> None:
     assert rows[0].normalized == {"resolves": True}
 
 
+def test_add_and_get_evidence_with_derived_from(store: SqliteStore) -> None:
+    store.create_investigation(
+        id="inv-1", indicator="example.com", type=IndicatorType.domain,
+        status=InvestigationStatus.running,
+    )
+    e = Evidence(
+        investigation_id="inv-1",
+        source=Source.whois,
+        normalized={"asn": "AS15133"},
+        derived_from="example.com",
+    )
+    store.add_evidence(e)
+
+    rows = store.get_evidence("inv-1")
+    assert len(rows) == 1
+    assert rows[0].derived_from == "example.com"
+
+
 def test_add_and_get_log(store: SqliteStore) -> None:
     store.create_investigation(
         id="inv-1", indicator="example.com", type=IndicatorType.domain,

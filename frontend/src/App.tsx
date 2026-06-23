@@ -141,22 +141,34 @@ function Placeholder({ children }: { children: ReactNode }) {
 }
 
 function EvidenceCard({ ev }: { ev: Evidence }) {
-  const { source, verdict, error, normalized } = ev
+  const { source, verdict, error, normalized, derived_from } = ev
   return (
     <div style={{ border: '1px solid #ddd', borderRadius: 4, padding: '0.75rem', marginBottom: '0.5rem' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
-        <strong>{source.toUpperCase()}</strong>
+        <span>
+          <strong>{source.toUpperCase()}</strong>
+          {derived_from && (
+            <span style={{ marginLeft: '0.5rem', fontSize: '0.8em', color: '#888', fontStyle: 'italic' }}>
+              pivot ← {derived_from}
+            </span>
+          )}
+        </span>
         <span style={{ color: '#666' }}>{verdict}</span>
       </div>
       {error
         ? <p style={{ color: 'red', margin: 0 }}>{error}</p>
         : (
           <div style={{ fontSize: '0.85em' }}>
-            {normalized.a_records.length > 0 && (
-              <div>A records: {normalized.a_records.join(', ')}</div>
-            )}
-            {normalized.ptr && <div>PTR: {normalized.ptr}</div>}
-            {!normalized.resolves && <span style={{ color: '#999' }}>No resolution</span>}
+            {Object.entries(normalized).map(([k, v]) => (
+              <div key={k}>
+                <span style={{ color: '#555' }}>{k}:</span>{' '}
+                {Array.isArray(v)
+                  ? (v.length > 0 ? (v as unknown[]).map(String).join(', ') : <span style={{ color: '#999' }}>—</span>)
+                  : v === null || v === undefined
+                    ? <span style={{ color: '#999' }}>—</span>
+                    : String(v)}
+              </div>
+            ))}
           </div>
         )}
     </div>

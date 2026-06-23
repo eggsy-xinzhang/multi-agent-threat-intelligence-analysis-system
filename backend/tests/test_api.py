@@ -7,19 +7,37 @@ from fastapi.testclient import TestClient
 
 from app.api.main import app
 from app.api.routes import get_store
-from app.models import Evidence, Source, Verdict
+from app.models import Evidence, Source, SourceStatus, Verdict
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore
 
 
-def _fake_dns(indicator: str, investigation_id: str) -> Evidence:
-    return Evidence(
-        investigation_id=investigation_id,
-        source=Source.dns,
-        raw_data={"type": "A", "records": ["93.184.216.34"]},
+class _FakeFetcher:
+    def __init__(self, source: Source, normalized: dict, error: str | None = None) -> None:
+        self._source = source
+        self._normalized = normalized
+        self._error = error
+
+    def fetch(self, indicator: str, inv_id: str) -> Evidence:
+        return Evidence(
+            investigation_id=inv_id,
+            source=self._source,
+            normalized=dict(self._normalized),
+            error=self._error,
+            verdict=Verdict.unknown,
+        )
+
+
+_MOCK_FETCHERS = {
+    Source.dns: _FakeFetcher(
+        Source.dns,
         normalized={"a_records": ["93.184.216.34"], "ptr": None, "resolves": True},
-        verdict=Verdict.unknown,
-    )
+    ),
+    Source.whois: _FakeFetcher(
+        Source.whois,
+        normalized={"registrar": "Test Registrar", "country": "US"},
+    ),
+}
 
 
 @pytest.fixture
@@ -56,18 +74,22 @@ def test_health(client: TestClient) -> None:
 
 
 def test_post_investigation_returns_201(client: TestClient) -> None:
-    with patch("app.service.DnsFetcher") as MockFetcher:
-        MockFetcher.return_value.fetch.side_effect = _fake_dns
+    with patch("app.service.FETCHERS", _MOCK_FETCHERS):
         resp = client.post("/api/v1/investigations", json={"indicator": "example.com"})
 
     assert resp.status_code == 201
     data = resp.json()
     assert data["indicator"] == "example.com"
     assert data["status"] == "completed"
-    assert len(data["evidence"]) == 1
-    assert data["evidence"][0]["source"] == "dns"
-    assert len(data["logs"]) == 1
-    assert data["logs"][0]["action"] == "queried"
+    # L1: dns + whois for domain + dns + whois for pivot IP = 4 evidence
+    assert len(data["evidence"]) == 4
+    sources = {ev["source"] for ev in data["evidence"]}
+    assert "dns" in sources
+    assert "whois" in sources
+    # Logs contain both queried and skipped actions
+    actions = {log["action"] for log in data["logs"]}
+    assert SourceStatus.queried.value in actions
+    assert SourceStatus.skipped.value in actions
 
 
 def test_post_invalid_indicator_returns_422(client: TestClient) -> None:
@@ -86,15 +108,16 @@ def test_post_missing_body_returns_422(client: TestClient) -> None:
 
 
 def test_get_investigation_by_id(client: TestClient) -> None:
-    with patch("app.service.DnsFetcher") as MockFetcher:
-        MockFetcher.return_value.fetch.side_effect = _fake_dns
+    with patch("app.service.FETCHERS", _MOCK_FETCHERS):
         post = client.post("/api/v1/investigations", json={"indicator": "example.com"})
 
     inv_id = post.json()["id"]
     resp = client.get(f"/api/v1/investigations/{inv_id}")
     assert resp.status_code == 200
-    assert resp.json()["id"] == inv_id
-    assert resp.json()["status"] == "completed"
+    data = resp.json()
+    assert data["id"] == inv_id
+    assert data["status"] == "completed"
+    assert len(data["evidence"]) == 4
 
 
 def test_get_investigation_not_found(client: TestClient) -> None:

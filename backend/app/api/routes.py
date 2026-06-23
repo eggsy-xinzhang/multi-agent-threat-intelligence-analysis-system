@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy import Engine
 
 from app.models import InvestigationResult
-from app.service import DEFAULT_DB_URL, investigate
+from app.service import DEFAULT_DB_URL, run_fixed_pipeline
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore
 
@@ -43,7 +43,7 @@ router = APIRouter()
 @router.post("/investigations", response_model=InvestigationResult, status_code=201)
 def create_investigation(body: InvestigateRequest, store: StoreDep) -> InvestigationResult:
     try:
-        return investigate(body.indicator, store=store)
+        return run_fixed_pipeline(body.indicator, store=store)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 

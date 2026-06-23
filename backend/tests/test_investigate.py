@@ -9,6 +9,7 @@ from app.models import (
     IndicatorType,
     InvestigationStatus,
     Source,
+    SourceStatus,
     Verdict,
 )
 from app.service import detect_and_validate, investigate
@@ -17,7 +18,7 @@ from app.storage.repository import SqliteStore
 
 
 # ---------------------------------------------------------------------------
-# Fixtures
+# Fixtures and helpers
 # ---------------------------------------------------------------------------
 
 
@@ -31,24 +32,54 @@ def store(tmp_path: Path) -> Generator[SqliteStore, None, None]:
         session.close()
 
 
-def _fake_dns_evidence(indicator: str, investigation_id: str) -> Evidence:
-    return Evidence(
-        investigation_id=investigation_id,
-        source=Source.dns,
-        raw_data={"type": "A", "records": ["93.184.216.34"]},
-        normalized={"a_records": ["93.184.216.34"], "ptr": None, "resolves": True},
-        verdict=Verdict.unknown,
-    )
+class _FakeFetcher:
+    """Minimal fetcher that returns a controlled Evidence."""
+
+    def __init__(self, source: Source, normalized: dict, error: str | None = None) -> None:
+        self._source = source
+        self._normalized = normalized
+        self._error = error
+
+    def fetch(self, indicator: str, inv_id: str) -> Evidence:
+        return Evidence(
+            investigation_id=inv_id,
+            source=self._source,
+            normalized=dict(self._normalized),
+            error=self._error,
+            verdict=Verdict.unknown,
+        )
+
+
+_DNS_WITH_A = _FakeFetcher(
+    Source.dns,
+    normalized={"a_records": ["93.184.216.34"], "ptr": None, "resolves": True},
+)
+_DNS_NO_A = _FakeFetcher(
+    Source.dns,
+    normalized={"a_records": [], "ptr": None, "resolves": False},
+    error="NXDOMAIN",
+)
+_DNS_PTR = _FakeFetcher(
+    Source.dns,
+    normalized={"a_records": [], "ptr": "one.one.one.one.", "resolves": True},
+)
+_WHOIS_OK = _FakeFetcher(
+    Source.whois,
+    normalized={"registrar": "Test Registrar", "country": "US"},
+)
+
+_FETCHERS_DOMAIN = {Source.dns: _DNS_WITH_A, Source.whois: _WHOIS_OK}
+_FETCHERS_IP = {Source.dns: _DNS_PTR, Source.whois: _WHOIS_OK}
+_FETCHERS_DNS_FAIL = {Source.dns: _DNS_NO_A, Source.whois: _WHOIS_OK}
 
 
 # ---------------------------------------------------------------------------
-# investigate()
+# investigate() — L1 multi-source behaviour
 # ---------------------------------------------------------------------------
 
 
 def test_investigate_returns_completed_result(store: SqliteStore) -> None:
-    with patch("app.service.DnsFetcher") as MockFetcher:
-        MockFetcher.return_value.fetch.side_effect = _fake_dns_evidence
+    with patch("app.service.FETCHERS", _FETCHERS_DOMAIN):
         result = investigate("example.com", store=store)
 
     assert result.indicator == "example.com"
@@ -56,68 +87,68 @@ def test_investigate_returns_completed_result(store: SqliteStore) -> None:
     assert result.status == InvestigationStatus.completed
 
 
-def test_investigate_result_contains_evidence_and_log(store: SqliteStore) -> None:
-    with patch("app.service.DnsFetcher") as MockFetcher:
-        MockFetcher.return_value.fetch.side_effect = _fake_dns_evidence
+def test_investigate_result_contains_multi_source_evidence(store: SqliteStore) -> None:
+    with patch("app.service.FETCHERS", _FETCHERS_DOMAIN):
         result = investigate("example.com", store=store)
 
-    assert len(result.evidence) == 1
-    assert result.evidence[0].source == Source.dns
-    assert len(result.logs) == 1
-    assert result.logs[0].component == "dns"
-    assert result.logs[0].action == "queried"
-    assert result.logs[0].step == 1
+    # L1: dns + whois for domain, dns + whois for pivot IP = 4 evidence entries
+    assert len(result.evidence) == 4
+    sources = {e.source for e in result.evidence}
+    assert Source.dns in sources
+    assert Source.whois in sources
+
+
+def test_investigate_logs_contain_queried_and_skipped(store: SqliteStore) -> None:
+    with patch("app.service.FETCHERS", _FETCHERS_DOMAIN):
+        result = investigate("example.com", store=store)
+
+    actions = {log.action for log in result.logs}
+    assert SourceStatus.queried.value in actions
+    assert SourceStatus.skipped.value in actions
+
+
+def test_investigate_log_components_are_source_names(store: SqliteStore) -> None:
+    valid_sources = {s.value for s in Source}
+    with patch("app.service.FETCHERS", _FETCHERS_DOMAIN):
+        result = investigate("example.com", store=store)
+
+    for log in result.logs:
+        assert log.component in valid_sources
 
 
 def test_investigate_persists_to_db(store: SqliteStore) -> None:
-    with patch("app.service.DnsFetcher") as MockFetcher:
-        MockFetcher.return_value.fetch.side_effect = _fake_dns_evidence
+    with patch("app.service.FETCHERS", _FETCHERS_DOMAIN):
         result = investigate("example.com", store=store)
 
     from_db = store.get_investigation(result.id)
     assert from_db is not None
     assert from_db.status == InvestigationStatus.completed
-    assert len(from_db.evidence) == 1
-    assert len(from_db.logs) == 1
+    assert len(from_db.evidence) == 4
 
 
 def test_investigate_ip_indicator(store: SqliteStore) -> None:
-    def _fake_ptr(indicator: str, investigation_id: str) -> Evidence:
-        return Evidence(
-            investigation_id=investigation_id,
-            source=Source.dns,
-            normalized={"a_records": [], "ptr": "one.one.one.one.", "resolves": True},
-            verdict=Verdict.unknown,
-        )
-
-    with patch("app.service.DnsFetcher") as MockFetcher:
-        MockFetcher.return_value.fetch.side_effect = _fake_ptr
+    with patch("app.service.FETCHERS", _FETCHERS_IP):
         result = investigate("1.1.1.1", store=store)
 
     assert result.type == IndicatorType.ip
     assert result.status == InvestigationStatus.completed
+    # IP: 2 evidence (dns + whois), no pivot
+    assert len(result.evidence) == 2
+    assert all(e.derived_from is None for e in result.evidence)
 
 
 def test_investigate_dns_failure_still_completes(store: SqliteStore) -> None:
-    def _error_evidence(indicator: str, investigation_id: str) -> Evidence:
-        return Evidence(
-            investigation_id=investigation_id,
-            source=Source.dns,
-            normalized={"a_records": [], "ptr": None, "resolves": False},
-            verdict=Verdict.unknown,
-            error="NXDOMAIN",
-        )
-
-    with patch("app.service.DnsFetcher") as MockFetcher:
-        MockFetcher.return_value.fetch.side_effect = _error_evidence
+    with patch("app.service.FETCHERS", _FETCHERS_DNS_FAIL):
         result = investigate("nonexistent.invalid", store=store)
 
     assert result.status == InvestigationStatus.completed
-    assert result.evidence[0].error == "NXDOMAIN"
+    dns_evs = [e for e in result.evidence if e.source == Source.dns]
+    assert len(dns_evs) == 1
+    assert dns_evs[0].error == "NXDOMAIN"
 
 
 # ---------------------------------------------------------------------------
-# detect_and_validate()
+# detect_and_validate() — unchanged from L0
 # ---------------------------------------------------------------------------
 
 

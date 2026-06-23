@@ -1,18 +1,13 @@
-export interface EvidenceNormalized {
-  a_records: string[]
-  ptr: string | null
-  resolves: boolean
-}
-
 export interface Evidence {
   id: string
   investigation_id: string
   source: string
   raw_data: Record<string, unknown>
-  normalized: EvidenceNormalized
+  normalized: Record<string, unknown>
   verdict: string
   error: string | null
   fetched_at: string
+  derived_from: string | null
 }
 
 export interface AgentLog {

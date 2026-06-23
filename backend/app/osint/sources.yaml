@@ -1,0 +1,49 @@
+sources:
+  - name: dns
+    tier: 1
+    supported_types: [ip, domain]
+    requires_key: false
+    enabled: true
+    timeout: 5
+
+  - name: whois
+    tier: 1
+    supported_types: [ip, domain]
+    requires_key: false
+    enabled: true
+    timeout: 10
+
+  - name: abuseipdb
+    tier: 1
+    supported_types: [ip]
+    requires_key: true
+    enabled: false
+    timeout: 10
+
+  - name: urlhaus
+    tier: 1
+    supported_types: [domain, url]
+    requires_key: true
+    enabled: false
+    timeout: 10
+
+  - name: virustotal
+    tier: 2
+    supported_types: [ip, domain, url, hash]
+    requires_key: true
+    enabled: false
+    timeout: 15
+
+  - name: otx
+    tier: 2
+    supported_types: [ip, domain, hash]
+    requires_key: true
+    enabled: false
+    timeout: 15
+
+  - name: shodan
+    tier: 2
+    supported_types: [ip]
+    requires_key: true
+    enabled: false
+    timeout: 10

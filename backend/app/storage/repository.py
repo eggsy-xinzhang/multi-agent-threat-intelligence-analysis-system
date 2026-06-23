@@ -70,6 +70,7 @@ class SqliteStore:
                 normalized=evidence.normalized,
                 verdict=evidence.verdict.value,
                 error=evidence.error,
+                derived_from=evidence.derived_from,
                 fetched_at=evidence.fetched_at.replace(tzinfo=None),
             )
         )
@@ -113,6 +114,7 @@ class SqliteStore:
                 normalized=r.normalized or {},
                 verdict=Verdict(r.verdict),
                 error=r.error,
+                derived_from=r.derived_from,
                 fetched_at=r.fetched_at,
             )
             for r in self._s.scalars(stmt)

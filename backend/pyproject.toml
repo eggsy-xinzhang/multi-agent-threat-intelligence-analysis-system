@@ -8,6 +8,9 @@ dependencies = [
     "pydantic",
     "dnspython",
     "sqlalchemy>=2.0",
+    "pyyaml",
+    "python-whois",
+    "ipwhois",
 ]
 
 [dependency-groups]
@@ -17,6 +20,7 @@ dev = ["pytest", "pyright", "ruff", "httpx2"]
 pythonVersion = "3.11"
 venvPath = "."
 venv = ".venv"
+reportMissingTypeStubs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

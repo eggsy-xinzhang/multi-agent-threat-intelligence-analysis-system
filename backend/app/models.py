@@ -53,6 +53,14 @@ class InvestigationStatus(str, Enum):
     uncertain = "uncertain"
 
 
+class SourceStatus(str, Enum):
+    """Per-source outcome recorded on agent_logs.action by the fixed pipeline."""
+
+    queried = "queried"
+    failed = "failed"
+    skipped = "skipped"
+
+
 # ---------------------------------------------------------------------------
 # Core models
 # ---------------------------------------------------------------------------
@@ -66,6 +74,9 @@ class Evidence(BaseModel):
     normalized: dict[str, Any] = Field(default_factory=dict)
     verdict: Verdict = Verdict.unknown
     error: str | None = None
+    # Pivot trace: the original indicator this evidence was derived from
+    # (e.g. domain -> resolved IP). None for evidence on the primary indicator.
+    derived_from: str | None = None
     fetched_at: datetime = Field(default_factory=_now)
 
 
@@ -99,3 +110,11 @@ class InvestigationResult(BaseModel):
     status: InvestigationStatus
     evidence: list[Evidence]
     logs: list[AgentLog]
+
+
+class SourcePlan(BaseModel):
+    """Ordered set of sources to query for an indicator, produced by SourceRegistry."""
+
+    indicator: str
+    type: IndicatorType
+    sources: list[Source] = Field(default_factory=list)

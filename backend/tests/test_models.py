@@ -6,6 +6,8 @@ from app.models import (
     InvestigationState,
     InvestigationStatus,
     Source,
+    SourcePlan,
+    SourceStatus,
     Verdict,
 )
 
@@ -17,6 +19,30 @@ def test_evidence_defaults() -> None:
     assert e.error is None
     assert e.raw_data == {}
     assert e.normalized == {}
+    assert e.derived_from is None
+
+
+def test_evidence_derived_from() -> None:
+    e = Evidence(
+        investigation_id="inv-1", source=Source.whois, derived_from="example.com"
+    )
+    assert e.derived_from == "example.com"
+
+
+def test_source_status_values() -> None:
+    assert SourceStatus.queried.value == "queried"
+    assert SourceStatus.failed.value == "failed"
+    assert SourceStatus.skipped.value == "skipped"
+
+
+def test_source_plan() -> None:
+    plan = SourcePlan(
+        indicator="example.com",
+        type=IndicatorType.domain,
+        sources=[Source.dns, Source.whois],
+    )
+    assert plan.sources == [Source.dns, Source.whois]
+    assert SourcePlan(indicator="1.1.1.1", type=IndicatorType.ip).sources == []
 
 
 def test_agent_log() -> None:

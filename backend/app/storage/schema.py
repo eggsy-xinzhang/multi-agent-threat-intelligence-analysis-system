@@ -32,6 +32,7 @@ class EvidenceRow(Base):
     normalized: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     verdict: Mapped[str] = mapped_column(String)
     error: Mapped[str | None] = mapped_column(Text)
+    derived_from: Mapped[str | None] = mapped_column(String, nullable=True)
     fetched_at: Mapped[datetime] = mapped_column(DateTime)
 
 
