@@ -140,6 +140,23 @@ function Placeholder({ children }: { children: ReactNode }) {
   )
 }
 
+function SignalFields({ signal }: { signal: Record<string, unknown> | undefined }) {
+  if (!signal) return null
+  const cats = signal.categories as string[] | undefined
+  const score = signal.source_score as number | null | undefined
+  if (!cats?.length && score == null) return null
+  return (
+    <>
+      {cats && cats.length > 0 && (
+        <div><span style={{ color: '#555' }}>categories:</span>{' '}{cats.join(', ')}</div>
+      )}
+      {score != null && (
+        <div><span style={{ color: '#555' }}>score:</span>{' '}{score}</div>
+      )}
+    </>
+  )
+}
+
 function EvidenceCard({ ev }: { ev: Evidence }) {
   const { source, verdict, error, normalized, derived_from } = ev
   return (
@@ -159,16 +176,19 @@ function EvidenceCard({ ev }: { ev: Evidence }) {
         ? <p style={{ color: 'red', margin: 0 }}>{error}</p>
         : (
           <div style={{ fontSize: '0.85em' }}>
-            {Object.entries(normalized).map(([k, v]) => (
-              <div key={k}>
-                <span style={{ color: '#555' }}>{k}:</span>{' '}
-                {Array.isArray(v)
-                  ? (v.length > 0 ? (v as unknown[]).map(String).join(', ') : <span style={{ color: '#999' }}>—</span>)
-                  : v === null || v === undefined
-                    ? <span style={{ color: '#999' }}>—</span>
-                    : String(v)}
-              </div>
-            ))}
+            {Object.entries(normalized)
+              .filter(([k]) => k !== 'signal')
+              .map(([k, v]) => (
+                <div key={k}>
+                  <span style={{ color: '#555' }}>{k}:</span>{' '}
+                  {Array.isArray(v)
+                    ? (v.length > 0 ? (v as unknown[]).map(String).join(', ') : <span style={{ color: '#999' }}>—</span>)
+                    : v === null || v === undefined
+                      ? <span style={{ color: '#999' }}>—</span>
+                      : String(v)}
+                </div>
+              ))}
+            <SignalFields signal={normalized.signal as Record<string, unknown> | undefined} />
           </div>
         )}
     </div>

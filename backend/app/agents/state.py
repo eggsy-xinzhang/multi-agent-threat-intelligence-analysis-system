@@ -44,6 +44,17 @@ class SupervisorState(TypedDict):
     recommended_next: list[str]
     rationale: str
     stop_signal: bool
+    # L3 verdict/report (written by Reasoning, persisted by Orchestrator terminal)
+    verdict: str | None
+    confidence: float | None
+    risk_score: float | None
+    risk_level: str | None
+    report: dict[str, Any] | None   # serialized ReportContent, or None
+    # Coverage scalars (D5/D8, written by Executor)
+    eligible_source_count: int
+    successful_source_count: int
+    successful_verdict_capable_count: int
+    source_coverage: float
     # Terminal
     stop_reason: str | None
     status: str                   # InvestigationStatus.value
@@ -75,6 +86,15 @@ def make_initial_state(
         recommended_next=[],
         rationale="",
         stop_signal=False,
+        verdict=None,
+        confidence=None,
+        risk_score=None,
+        risk_level=None,
+        report=None,
+        eligible_source_count=0,
+        successful_source_count=0,
+        successful_verdict_capable_count=0,
+        source_coverage=0.0,
         stop_reason=None,
         status=InvestigationStatus.running.value,
     )

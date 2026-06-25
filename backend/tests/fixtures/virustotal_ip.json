@@ -1,0 +1,45 @@
+{
+  "data": {
+    "id": "185.220.101.47",
+    "type": "ip_address",
+    "attributes": {
+      "last_analysis_stats": {
+        "malicious": 14,
+        "suspicious": 3,
+        "undetected": 29,
+        "harmless": 45,
+        "timeout": 0
+      },
+      "last_analysis_results": {
+        "Abusix": {
+          "method": "blacklist",
+          "engine_name": "Abusix",
+          "category": "malicious",
+          "result": "malicious"
+        },
+        "ADMINUSLabs": {
+          "method": "blacklist",
+          "engine_name": "ADMINUSLabs",
+          "category": "malicious",
+          "result": "malicious"
+        },
+        "Acronis": {
+          "method": "blacklist",
+          "engine_name": "Acronis",
+          "category": "harmless",
+          "result": "clean"
+        }
+      },
+      "reputation": -21,
+      "total_votes": {
+        "harmless": 0,
+        "malicious": 10
+      },
+      "last_analysis_date": 1782400048,
+      "as_owner": "Stiftung Erneuerbare Freiheit",
+      "asn": 60729,
+      "network": "185.220.101.0/24",
+      "country": "DE"
+    }
+  }
+}

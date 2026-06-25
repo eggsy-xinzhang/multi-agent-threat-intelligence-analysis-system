@@ -5,7 +5,7 @@ Usage (from backend/):
     uv run python -m eval.runner --dataset eval/data/smoke.json --runner b1
     uv run python -m eval.runner --dataset eval/data/smoke.json --runner system
 
-Runner registry (as of L2b):
+Runner registry (as of L3):
     b0     — run_single_llm_baseline: single LLM call over the raw indicator, no OSINT fetch
     b1     — run_fixed_pipeline: multi-source fixed pipeline (B1 frozen baseline)
     system — run_supervisor_system: full LangGraph supervisor loop
@@ -38,6 +38,14 @@ RUNNERS: dict[str, Callable[..., InvestigationResult]] = {
     "system": run_supervisor_system,
 }
 
+# D10: runner-level verdict support flag. Decided here, never inferred from result.verdict.
+# b0/b1 never emit a verdict; system does after L3.
+RUNNER_SUPPORTS_VERDICT: dict[str, bool] = {
+    "b0": False,
+    "b1": False,
+    "system": True,
+}
+
 _DATASET_DEFAULT = Path(__file__).parent / "data" / "smoke.json"
 # Default eval DB — never writes to backend/osint.db.
 EVAL_DB_DEFAULT = Path(__file__).parent / "results" / "eval_runs.db"
@@ -57,7 +65,8 @@ class EvalSummary:
     mean_source_coverage: float
     pivot_fired_rate: float | None  # None when no pivot_required cases in dataset
     mean_latency_ms: float | None
-    verdict_accuracy: None  # always None for B1 (verdict always unknown)
+    verdict_accuracy: float | None  # mean over decisive-gold cases; None for b0/b1 or no decisive
+    verdict_coverage: float | None  # non-unknown predictions / decisive-gold; None for b0/b1
 
 
 def run_eval(
@@ -82,6 +91,7 @@ def run_eval(
             f"runner {runner_name!r} not registered; available: {sorted(RUNNERS)}"
         )
     runner_fn = RUNNERS[runner_name]
+    supports_verdict = RUNNER_SUPPORTS_VERDICT.get(runner_name, False)
     actual_splits = splits if splits is not None else {"smoke"}
 
     if eval_db_url is None:
@@ -91,7 +101,10 @@ def run_eval(
 
     cases_data = load_dataset(dataset_path, splits=splits)
     case_metrics = [
-        _run_one_case(case, runner_fn, _enabled_source_count(case["type"]), session_factory)
+        _run_one_case(
+            case, runner_fn, _enabled_source_count(case["type"]), session_factory,
+            runner_supports_verdict=supports_verdict,
+        )
         for case in cases_data
     ]
 
@@ -100,6 +113,7 @@ def run_eval(
         dataset_path=str(dataset_path),
         splits_used=sorted(actual_splits),
         cases=case_metrics,
+        runner_supports_verdict=supports_verdict,
     )
 
     if output_dir is not None:
@@ -109,11 +123,17 @@ def run_eval(
 
 
 def _enabled_source_count(indicator_type_str: str) -> int:
-    """Count enabled sources for this indicator type from the registry."""
+    """Count CALLABLE sources for this indicator type (D5: enabled AND key-available).
+
+    Must use `is_callable`, not raw `enabled`: a key-gated source enabled without its key
+    (e.g. abuseipdb/virustotal in a keyless run) is not actually reachable, so counting it
+    would inflate the coverage denominator and break the 0..1 invariant — the exact D5 bug.
+    This mirrors the Executor's own coverage denominator.
+    """
     ind_type = IndicatorType(indicator_type_str)
     return sum(
         1 for s in _registry.plan_for(ind_type).sources
-        if _registry.config_for(s).enabled
+        if _registry.config_for(s).is_callable()
     )
 
 
@@ -122,6 +142,7 @@ def _run_one_case(
     runner_fn: Callable[..., InvestigationResult],
     enabled_source_count: int,
     session_factory: Callable,
+    runner_supports_verdict: bool = False,
 ) -> CaseMetrics:
     error: str | None = None
     result: InvestigationResult | None = None
@@ -136,7 +157,8 @@ def _run_one_case(
         session.close()
     latency_ms = (time.monotonic() - start) * 1000
     return compute_case_metrics(
-        result, case, enabled_source_count, error=error, latency_ms=latency_ms
+        result, case, enabled_source_count, error=error, latency_ms=latency_ms,
+        runner_supports_verdict=runner_supports_verdict,
     )
 
 
@@ -145,6 +167,7 @@ def _build_summary(
     dataset_path: str,
     splits_used: list[str],
     cases: list[CaseMetrics],
+    runner_supports_verdict: bool = False,
 ) -> EvalSummary:
     n = len(cases)
     if n == 0:
@@ -160,6 +183,7 @@ def _build_summary(
             pivot_fired_rate=None,
             mean_latency_ms=None,
             verdict_accuracy=None,
+            verdict_coverage=None,
         )
 
     pipeline_success_rate = sum(1 for c in cases if c.pipeline_success) / n
@@ -176,6 +200,26 @@ def _build_summary(
     timed = [c.latency_ms for c in cases if c.latency_ms is not None]
     mean_latency_ms: float | None = sum(timed) / len(timed) if timed else None
 
+    # D10 verdict accuracy + coverage (system runner only)
+    verdict_accuracy: float | None = None
+    verdict_coverage: float | None = None
+    if runner_supports_verdict:
+        scored = [c for c in cases if c.verdict_accuracy is not None]
+        verdict_accuracy = sum(c.verdict_accuracy for c in scored) / len(scored) if scored else None  # type: ignore[arg-type]
+        # verdict_coverage = fraction of decisive-gold cases with a non-unknown prediction
+        decisive_cases = [
+            c for c in cases
+            if c.verdict_accuracy is not None  # decisive gold only
+        ]
+        if decisive_cases:
+            non_abstaining = sum(
+                1 for c in decisive_cases
+                if c.predicted_verdict is not None and c.predicted_verdict != "unknown"
+            )
+            verdict_coverage = non_abstaining / len(decisive_cases)
+        else:
+            verdict_coverage = None
+
     return EvalSummary(
         runner=runner,
         dataset_path=dataset_path,
@@ -187,7 +231,8 @@ def _build_summary(
         mean_source_coverage=mean_source_coverage,
         pivot_fired_rate=pivot_fired_rate,
         mean_latency_ms=mean_latency_ms,
-        verdict_accuracy=None,
+        verdict_accuracy=verdict_accuracy,
+        verdict_coverage=verdict_coverage,
     )
 
 
@@ -259,7 +304,16 @@ def main() -> None:
         print(f"  pivot_fired_rate      : {summary.pivot_fired_rate:.1%}")
     if summary.mean_latency_ms is not None:
         print(f"  mean_latency_ms       : {summary.mean_latency_ms:.0f} ms")
-    print(f"  verdict_accuracy      : {summary.verdict_accuracy!r}  (B1: always null)")
+    if summary.verdict_accuracy is not None:
+        print(f"  verdict_accuracy      : {summary.verdict_accuracy:.1%}")
+    elif RUNNER_SUPPORTS_VERDICT.get(summary.runner, False):
+        print(f"  verdict_accuracy      : null (no decisive-gold cases in dataset)")
+    else:
+        print(f"  verdict_accuracy      : null (runner does not support verdict)")
+    if summary.verdict_coverage is not None:
+        print(f"  verdict_coverage      : {summary.verdict_coverage:.1%}")
+    else:
+        print(f"  verdict_coverage      : null")
     if args.output:
         print(f"  results written to    : {args.output}/")
 

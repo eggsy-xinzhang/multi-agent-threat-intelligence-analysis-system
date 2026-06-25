@@ -4,6 +4,8 @@
 
 Agentic AI threat intelligence analysis system: one raw indicator goes through a 3-agent supervisor loop to collect OSINT evidence, reason over it, and produce an explainable structured report.
 
+The Goal and 7-layer Workflow in `docs/00_最终系统设计文档.md` §0.0 are the project INVARIANT. The 3-agent decomposition and the exact Orchestrator/Executor/Reasoning boundaries are the current best HYPOTHESIS serving that goal — not the goal itself — and may be revised if development evidence shows a boundary is wrong (the architecture already changed once: single-agent → 3-agent). When proposing a structural change, justify it against §0.0: it must keep the §2 hard constraints, stay auditable, and remain distinguishable from the B1 fixed pipeline so RQ1–3 still have an answer. Do not silently drift the agent boundaries — surface the proposal and log open boundary questions in `docs/待定决策清单.md`.
+
 ## 2. Tech Stack And Hard Constraints
 
 - Architecture source of truth: `docs/00_最终系统设计文档.md`; unresolved choices live in `docs/待定决策清单.md`.

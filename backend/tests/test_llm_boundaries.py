@@ -48,9 +48,21 @@ def test_llm_does_not_write_deterministic_score_fields() -> None:
         '"confidence":',   "'confidence':",   ".confidence =",
         '"risk_score":',   "'risk_score':",   ".risk_score =",
         '"verdict_accuracy":', "'verdict_accuracy':", ".verdict_accuracy =",
+        # T6: verdict must never appear as a raw key read from LLM output
+        '"verdict":',      "'verdict':",
     ]
     offenders = [p for p in forbidden_write_patterns if p in text]
     assert offenders == [], f"reasoning.py writes forbidden score fields: {offenders}"
+
+
+def test_reasoning_tools_import_no_litellm() -> None:
+    reasoning_pkg = APP / "reasoning"
+    offenders = []
+    for path in reasoning_pkg.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if "import litellm" in text or "from litellm" in text:
+            offenders.append(str(path))
+    assert offenders == [], f"app/reasoning/* imports litellm: {offenders}"
 
 
 def test_reasoning_validator_rejects_unstructured_llm_output() -> None:

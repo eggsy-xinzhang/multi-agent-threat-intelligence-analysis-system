@@ -158,8 +158,10 @@ def test_ip_whois_exception_returns_error_evidence() -> None:
 # FETCHERS mapping
 # ---------------------------------------------------------------------------
 
-def test_fetchers_contains_only_dns_and_whois() -> None:
-    assert set(FETCHERS.keys()) == {Source.dns, Source.whois}
+def test_fetchers_contains_dns_and_whois() -> None:
+    # abuseipdb is now registered (T7, default-disabled); dns+whois remain present.
+    assert Source.dns in FETCHERS
+    assert Source.whois in FETCHERS
 
 
 def test_fetchers_whois_is_whois_fetcher() -> None:

@@ -136,3 +136,76 @@ def test_load_config_no_llm_call_made(tmp_path: Path, monkeypatch: pytest.Monkey
     import app.core.config as mod
     assert not hasattr(mod, "litellm"), "config module must not import litellm"
     load_config(cfg_file)   # must not raise or call anything
+
+
+# ---------------------------------------------------------------------------
+# Scoring config (L3 / T0)
+# ---------------------------------------------------------------------------
+
+
+def test_scoring_defaults_when_absent(tmp_path: Path) -> None:
+    # _VALID_YAML has no `scoring:` block -> typed defaults still load (B0/B1 configs unaffected).
+    cfg = load_config(_write_cfg(tmp_path, _VALID_YAML))
+    s = cfg.scoring
+    assert s.thresholds.malicious == 0.70 and s.thresholds.suspicious == 0.40
+    assert s.benign.min_coverage == 1.0 and s.benign.min_vc_sources == 2
+    assert s.confidence.k == 0.7 and s.confidence.floor == 0.2
+    assert "abuseipdb" in s.source_class.verdict_capable
+    assert "dns" in s.source_class.context
+    assert s.source_class.benign_capable == frozenset()
+    assert s.reliability("abuseipdb") == 0.8 and s.reliability("dns") == 0.0
+
+
+def test_scoring_active_weights_renormalized_to_one(tmp_path: Path) -> None:
+    # decision B: infra inactive -> active weights {malicious_signal, recency} renormalized to 1.0.
+    s = load_config(_write_cfg(tmp_path, _VALID_YAML)).scoring
+    assert s.active_factors == frozenset({"malicious_signal", "recency"})
+    wmal = s.effective_weight("malicious_signal")
+    wrec = s.effective_weight("recency")
+    assert wmal + wrec == pytest.approx(1.0)
+    assert wmal == pytest.approx(0.55 / 0.70, abs=1e-3)
+    assert s.effective_weight("infrastructure_context") == 0.0   # inactive -> weight 0
+
+
+def test_scoring_rejects_benign_capable_not_subset(tmp_path: Path) -> None:
+    yaml_bad = _VALID_YAML + """
+scoring:
+  source_class:
+    verdict_capable: [abuseipdb]
+    context: [dns, whois]
+    benign_capable: [dns]
+"""
+    with pytest.raises(ValueError, match="benign_capable"):
+        load_config(_write_cfg(tmp_path, yaml_bad))
+
+
+def test_scoring_rejects_class_overlap(tmp_path: Path) -> None:
+    yaml_bad = _VALID_YAML + """
+scoring:
+  source_class:
+    verdict_capable: [abuseipdb, dns]
+    context: [dns, whois]
+    benign_capable: []
+"""
+    with pytest.raises(ValueError, match="verdict_capable and context"):
+        load_config(_write_cfg(tmp_path, yaml_bad))
+
+
+def test_scoring_partial_nested_override_deep_merges(tmp_path: Path) -> None:
+    # P3 fix: a partial nested block must not lose its sibling defaults.
+    yaml_partial = _VALID_YAML + """
+scoring:
+  thresholds:
+    malicious: 0.80
+"""
+    cfg = load_config(_write_cfg(tmp_path, yaml_partial))
+    assert cfg.scoring.thresholds.malicious == pytest.approx(0.80)
+    assert cfg.scoring.thresholds.suspicious == pytest.approx(0.40)   # default preserved
+
+
+def test_validate_source_class_against_registry(tmp_path: Path) -> None:
+    from app.core.config import validate_source_class_against_registry
+    cfg = load_config(_write_cfg(tmp_path, _VALID_YAML)).scoring   # default classification
+    validate_source_class_against_registry(cfg, ["dns", "whois"])   # both classified -> ok
+    with pytest.raises(ValueError, match="exactly one"):
+        validate_source_class_against_registry(cfg, ["mystery_source"])

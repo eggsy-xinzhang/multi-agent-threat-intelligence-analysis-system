@@ -35,12 +35,17 @@ import pytest
 
 from app.models import (
     AgentLog,
+    Claim,
     Evidence,
+    FactorScore,
     IndicatorType,
     InvestigationResult,
     InvestigationStatus,
+    ReportContent,
+    RiskLevel,
     Source,
     SourceStatus,
+    Verdict,
 )
 from eval.metrics import CaseMetrics, compute_case_metrics
 
@@ -74,19 +79,57 @@ def _evidence(
 
 
 def _result(
-    logs: list[AgentLog],
-    evidence: list[Evidence],
+    logs: list[AgentLog] | None = None,
+    evidence: list[Evidence] | None = None,
     indicator: str = "example.com",
     ind_type: IndicatorType = IndicatorType.domain,
     status: InvestigationStatus = InvestigationStatus.completed,
+    verdict: str | None = None,
+    confidence: float | None = None,
+    risk_score: float | None = None,
+    risk_level: str | None = None,
+    report: ReportContent | None = None,
 ) -> InvestigationResult:
     return InvestigationResult(
         id="inv-1",
         indicator=indicator,
         type=ind_type,
         status=status,
-        evidence=evidence,
-        logs=logs,
+        evidence=evidence or [],
+        logs=logs or [],
+        verdict=verdict,
+        confidence=confidence,
+        risk_score=risk_score,
+        risk_level=risk_level,
+        report=report,
+    )
+
+
+def _report(
+    verdict: str = "unknown",
+    confidence: float = 0.5,
+    risk_score: float = 0.0,
+    risk_level: str = "low",
+    factors: list[tuple[str, float, float]] | None = None,
+) -> ReportContent:
+    """Build a minimal ReportContent for tests.
+    factors: list of (name, value, weight) tuples.
+    """
+    risk_factors = [
+        FactorScore(name=n, value=v, weight=w, contribution=v * w)
+        for n, v, w in (factors or [])
+    ]
+    return ReportContent(
+        verdict=Verdict(verdict),
+        confidence=confidence,
+        risk_score=risk_score,
+        risk_level=RiskLevel(risk_level),
+        risk_factors=risk_factors,
+        evidence_claims=[],
+        evidence_refs=[],
+        gaps=[],
+        recommended_actions=[],
+        rationale="test",
     )
 
 
@@ -283,3 +326,152 @@ def test_latency_ms_is_none_when_not_provided() -> None:
 def test_error_field_carries_exception_message() -> None:
     m = compute_case_metrics(None, _case(), enabled_source_count=2, error="ConnectionError: timed out")
     assert m.error == "ConnectionError: timed out"
+
+
+# ---------------------------------------------------------------------------
+# T5 — verdict_accuracy + predicted_verdict + factor breakdown (D10)
+# ---------------------------------------------------------------------------
+
+
+def test_verdict_accuracy_decisive_match() -> None:
+    res = _result(verdict="benign", status=InvestigationStatus.completed)
+    m = compute_case_metrics(
+        res, {"id": "c", "indicator": "x", "label": "benign"}, 2,
+        runner_supports_verdict=True,
+    )
+    assert m.verdict_accuracy == 1.0
+    assert m.predicted_verdict == "benign"
+
+
+def test_verdict_accuracy_decisive_miss() -> None:
+    res = _result(verdict="malicious", status=InvestigationStatus.completed)
+    m = compute_case_metrics(
+        res, {"id": "c", "indicator": "x", "label": "benign"}, 2,
+        runner_supports_verdict=True,
+    )
+    assert m.verdict_accuracy == 0.0
+    assert m.predicted_verdict == "malicious"
+
+
+def test_gold_unknown_is_case_level_none() -> None:
+    # Case-level None: gold is non-decisive → accuracy is undefined for this case.
+    res = _result(verdict="benign", status=InvestigationStatus.completed)
+    m = compute_case_metrics(
+        res, {"id": "c", "indicator": "x", "label": "unknown"}, 2,
+        runner_supports_verdict=True,
+    )
+    assert m.verdict_accuracy is None
+    # predicted_verdict is still surfaced (for inspection), just not scored
+    assert m.predicted_verdict == "benign"
+
+
+def test_predicted_unknown_on_decisive_gold_is_miss_not_none() -> None:
+    # A verdict-supporting runner abstaining on decisive gold is a MISS (0), never dropped.
+    res = _result(verdict="unknown", status=InvestigationStatus.completed)
+    m = compute_case_metrics(
+        res, {"id": "c", "indicator": "x", "label": "benign"}, 2,
+        runner_supports_verdict=True,
+    )
+    assert m.verdict_accuracy == 0.0          # NOT None — abstention does not escape scoring
+
+
+def test_system_no_verdict_on_decisive_gold_is_miss() -> None:
+    # If system somehow produced verdict=None but runner DOES support verdicts,
+    # it is still a miss on decisive gold.
+    res = _result(verdict=None, status=InvestigationStatus.completed)
+    m = compute_case_metrics(
+        res, {"id": "c", "indicator": "x", "label": "benign"}, 2,
+        runner_supports_verdict=True,
+    )
+    assert m.verdict_accuracy == 0.0
+
+
+def test_b1_runner_level_none() -> None:
+    # Runner-level None: B1 never emits a verdict → per-case AND predicted_verdict are None.
+    res = _result(verdict=None, status=InvestigationStatus.completed)
+    m = compute_case_metrics(
+        res, {"id": "c", "indicator": "x", "label": "benign"}, 2,
+        runner_supports_verdict=False,
+    )
+    assert m.verdict_accuracy is None
+    assert m.predicted_verdict is None
+
+
+def test_runner_supports_verdict_defaults_to_false() -> None:
+    # When runner_supports_verdict is omitted (old callers), behaviour is B1-style.
+    res = _result(verdict="benign", status=InvestigationStatus.completed)
+    m = compute_case_metrics(res, _case(label="benign"), 2)
+    assert m.verdict_accuracy is None
+    assert m.predicted_verdict is None
+
+
+def test_case_metrics_carries_factor_breakdown() -> None:
+    rep = _report(
+        verdict="suspicious", risk_score=0.5,
+        factors=[("malicious_signal", 0.5, 0.55)],
+    )
+    res = _result(
+        verdict="suspicious", risk_score=0.5, confidence=0.7,
+        risk_level="medium", report=rep,
+    )
+    m = compute_case_metrics(
+        res, {"id": "c", "indicator": "x", "label": "suspicious"}, 2,
+        runner_supports_verdict=True,
+    )
+    assert m.risk_score == pytest.approx(0.5)
+    assert m.confidence == pytest.approx(0.7)
+    assert any(f["name"] == "malicious_signal" for f in m.factors)
+
+
+def test_factors_empty_when_no_report() -> None:
+    res = _result(verdict="unknown")
+    m = compute_case_metrics(res, _case(), 2, runner_supports_verdict=True)
+    assert m.factors == []
+
+
+def test_risk_score_and_confidence_forwarded_from_result() -> None:
+    res = _result(verdict="malicious", risk_score=0.8, confidence=0.9)
+    m = compute_case_metrics(res, _case(label="malicious"), 2, runner_supports_verdict=True)
+    assert m.risk_score == pytest.approx(0.8)
+    assert m.confidence == pytest.approx(0.9)
+
+
+def test_verdict_accuracy_suspicious_gold_match() -> None:
+    res = _result(verdict="suspicious")
+    m = compute_case_metrics(res, _case(label="suspicious"), 2, runner_supports_verdict=True)
+    assert m.verdict_accuracy == 1.0
+
+
+def test_verdict_accuracy_malicious_gold_match() -> None:
+    res = _result(verdict="malicious")
+    m = compute_case_metrics(res, _case(label="malicious"), 2, runner_supports_verdict=True)
+    assert m.verdict_accuracy == 1.0
+
+
+def test_result_none_for_system_decisive_gold_is_miss() -> None:
+    # P1 fix: system crash on decisive-gold case is a miss (0.0), NOT silently excluded.
+    m = compute_case_metrics(
+        None, {"id": "c", "indicator": "x", "label": "benign"}, 2,
+        error="ConnectionError", runner_supports_verdict=True,
+    )
+    assert m.verdict_accuracy == 0.0
+    assert m.predicted_verdict is None
+    assert m.pipeline_success is False
+
+
+def test_result_none_for_system_gold_unknown_stays_none() -> None:
+    # P1 fix: crash + gold=unknown → still case-level None (not decisive, not scoreable).
+    m = compute_case_metrics(
+        None, {"id": "c", "indicator": "x", "label": "unknown"}, 2,
+        error="crash", runner_supports_verdict=True,
+    )
+    assert m.verdict_accuracy is None
+
+
+def test_result_none_for_b1_runner_stays_none() -> None:
+    # B1 crash: runner_supports_verdict=False → None regardless of gold.
+    m = compute_case_metrics(
+        None, {"id": "c", "indicator": "x", "label": "benign"}, 2,
+        error="crash", runner_supports_verdict=False,
+    )
+    assert m.verdict_accuracy is None

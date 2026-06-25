@@ -1,0 +1,28 @@
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from app.core.config import ScoringConfig
+
+
+def compute_confidence(
+    summaries: list[dict[str, Any]],
+    agreement: float,
+    cfg: ScoringConfig,
+) -> float:
+    """Semi-deterministic confidence formula (D4).
+
+    n_eff = sum of reliability weights over all successful sources.
+    Context sources (dns, whois) have reliability 0.0, contributing nothing.
+    CONF_FLOOR gating is applied in decide_verdict (D5), not here.
+
+    confidence = clamp( (1 - exp(-K * n_eff)) * agree, 0, 1 )
+    """
+    n_eff = sum(
+        cfg.reliability(s["source"])
+        for s in summaries
+        if not s.get("error")
+    )
+    raw = (1.0 - math.exp(-cfg.confidence.k * n_eff)) * agreement
+    return max(0.0, min(1.0, raw))

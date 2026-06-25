@@ -26,7 +26,7 @@ from app.models import (
     Verdict,
 )
 from app.agents.graph import run_supervisor_system
-from eval.runner import RUNNERS, EvalSummary, run_eval  # fails until T1.5-4 implementation
+from eval.runner import RUNNER_SUPPORTS_VERDICT, RUNNERS, EvalSummary, run_eval  # fails until T1.5-4 implementation
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +239,13 @@ def test_run_eval_mean_query_count(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_run_eval_mean_source_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # both domain and ip have coverage 2/2 = 1.0 → mean = 1.0
+    # Hermetic: clear verdict-capable keys so only dns+whois are CALLABLE (D5 denominator),
+    # independent of the developer's .env (config.py load_dotenv would otherwise make
+    # abuseipdb/virustotal callable and lower the fake runner's coverage). With only
+    # dns+whois callable, both domain and ip have coverage 2/2 = 1.0 → mean = 1.0.
+    for k in ("ABUSEIPDB_API_KEY", "VIRUSTOTAL_API_KEY", "OTX_API_KEY",
+              "URLHAUS_API_KEY", "SHODAN_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
     summary = run_eval(_write_dataset(tmp_path))
     assert summary.mean_source_coverage == pytest.approx(1.0)
@@ -263,9 +269,10 @@ def test_run_eval_pivot_fired_rate_none_when_no_pivot_required(
     assert summary.pivot_fired_rate is None
 
 
-def test_run_eval_verdict_accuracy_always_none(
+def test_run_eval_verdict_accuracy_none_for_b1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # B1 has runner_supports_verdict=False → verdict_accuracy is always None.
     monkeypatch.setitem(RUNNERS, "b1", _fake_runner)
     summary = run_eval(_write_dataset(tmp_path))
     assert summary.verdict_accuracy is None
@@ -354,7 +361,10 @@ def test_eval_runner_system(tmp_path: Path, mock_fetchers) -> None:
     assert summary.runner == "system"
     assert summary.case_count == 2
     assert summary.pipeline_success_rate == pytest.approx(1.0)
-    assert summary.verdict_accuracy is None
+    # With context-only (dns+whois) sources, system returns verdict=unknown on every
+    # decisive-gold case → verdict_accuracy=0.0 (abstention is a miss, D10).
+    assert summary.verdict_accuracy == pytest.approx(0.0)
+    assert summary.verdict_coverage == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -453,4 +463,138 @@ def test_eval_three_runner_smoke(
     assert [s.runner for s in summaries] == ["b0", "b1", "system"]
     assert all(s.case_count == 1 for s in summaries)
     assert all(s.pipeline_success_rate == pytest.approx(1.0) for s in summaries)
-    assert all(s.verdict_accuracy is None for s in summaries)
+    # b0 + b1: runner_supports_verdict=False → None. system: context-only → unknown → 0.0 (miss).
+    b0_s, b1_s, sys_s = summaries
+    assert b0_s.verdict_accuracy is None
+    assert b1_s.verdict_accuracy is None
+    assert sys_s.verdict_accuracy == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# T5 — verdict_accuracy + verdict_coverage runner-level checks (D10)
+# ---------------------------------------------------------------------------
+
+
+def test_runner_supports_verdict_map() -> None:
+    from eval.runner import RUNNER_SUPPORTS_VERDICT
+    assert RUNNER_SUPPORTS_VERDICT.get("b0") is False
+    assert RUNNER_SUPPORTS_VERDICT.get("b1") is False
+    assert RUNNER_SUPPORTS_VERDICT.get("system") is True
+
+
+def test_b0_runner_verdict_accuracy_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B0 has runner_supports_verdict=False → summary verdict_accuracy is always None."""
+    monkeypatch.setitem(RUNNERS, "b0", _fake_runner)
+    summary = run_eval(_write_dataset(tmp_path), runner_name="b0")
+    assert summary.verdict_accuracy is None
+    assert summary.verdict_coverage is None
+
+
+def test_system_runner_verdict_coverage_is_float_or_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When system runner is patched with a fake, verdict_coverage is float | None."""
+    def _fake_system(indicator: str, store: object = None) -> InvestigationResult:
+        r = _domain_result(indicator)
+        return InvestigationResult(
+            id=r.id, indicator=r.indicator, type=r.type, status=r.status,
+            evidence=r.evidence, logs=r.logs, verdict="unknown",
+        )
+    monkeypatch.setitem(RUNNERS, "system", _fake_system)
+    summary = run_eval(_write_dataset(tmp_path), runner_name="system")
+    # Both cases have label="benign" (decisive gold), system predicts "unknown" → miss → 0.0
+    assert summary.verdict_accuracy == pytest.approx(0.0)
+    assert summary.verdict_coverage == pytest.approx(0.0)
+
+
+@pytest.mark.usefixtures("no_default_db")
+def test_eval_path_scores_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-4: prove the eval path produces non-zero accuracy with a decisive verdict.
+
+    On the real dns/whois-only registry, system returns verdict=unknown → accuracy=0.0.
+    This test injects a fake system runner that returns verdict=benign to prove the
+    metric computation path works end-to-end (not a detection quality claim).
+    """
+    from app.models import ReportContent, RiskLevel, Verdict as V
+
+    def _fake_system_benign(indicator: str, store: object = None) -> InvestigationResult:
+        report = ReportContent(
+            verdict=V.benign, confidence=0.9, risk_score=0.1,
+            risk_level=RiskLevel.low, risk_factors=[], evidence_claims=[],
+            evidence_refs=[], gaps=[], recommended_actions=[],
+            rationale="mocked benign",
+        )
+        return InvestigationResult(
+            id="mock-inv", indicator=indicator, type=IndicatorType.domain,
+            status=InvestigationStatus.completed, evidence=[], logs=[],
+            verdict="benign", confidence=0.9, risk_score=0.1, risk_level="low",
+            report=report,
+        )
+
+    monkeypatch.setitem(RUNNERS, "system", _fake_system_benign)
+
+    dataset = tmp_path / "one_benign.json"
+    dataset.write_text(
+        json.dumps([{
+            "id": "mock-001", "indicator": "example.com", "type": "domain",
+            "split": "smoke", "label": "benign",
+            "pivot_required": False, "expected_sources": [], "notes": "",
+        }]),
+        encoding="utf-8",
+    )
+
+    summary = run_eval(
+        dataset_path=dataset,
+        runner_name="system",
+        splits={"smoke"},
+        eval_db_url=f"sqlite:///{tmp_path}/e.db",
+    )
+
+    assert summary.verdict_accuracy == pytest.approx(1.0)
+    assert summary.verdict_coverage == pytest.approx(1.0)
+    # Calibration raw material present
+    case = summary.cases[0]
+    assert case.risk_score == pytest.approx(0.1)
+    assert case.confidence == pytest.approx(0.9)
+
+
+def test_system_runner_crash_on_decisive_gold_counts_as_zero_accuracy_and_zero_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 fix: a system crash on a decisive-gold case is a miss, not a silent exclusion.
+
+    If the runner raises, the case must still count in the accuracy denominator as 0.0
+    so that a broken system cannot game the metric by crashing on hard cases.
+    """
+    def _crashing_system(indicator: str, store: object = None) -> InvestigationResult:
+        raise RuntimeError("simulated crash")
+
+    monkeypatch.setitem(RUNNERS, "system", _crashing_system)
+
+    dataset = tmp_path / "crash.json"
+    dataset.write_text(
+        json.dumps([{
+            "id": "crash-001", "indicator": "evil.com", "type": "domain",
+            "split": "smoke", "label": "malicious",
+            "pivot_required": False, "expected_sources": [], "notes": "",
+        }]),
+        encoding="utf-8",
+    )
+
+    summary = run_eval(
+        dataset_path=dataset,
+        runner_name="system",
+        splits={"smoke"},
+        eval_db_url=f"sqlite:///{tmp_path}/crash.db",
+    )
+
+    assert summary.pipeline_success_rate == pytest.approx(0.0)
+    # decisive gold + crash → miss (0.0), NOT excluded from denominator
+    assert summary.verdict_accuracy == pytest.approx(0.0)
+    assert summary.verdict_coverage == pytest.approx(0.0)
+    assert summary.cases[0].verdict_accuracy == pytest.approx(0.0)
+    assert summary.cases[0].error == "simulated crash"

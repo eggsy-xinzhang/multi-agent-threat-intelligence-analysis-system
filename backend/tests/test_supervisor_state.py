@@ -43,6 +43,17 @@ def test_orchestrator_phase_values() -> None:
     assert OrchestratorPhase.terminal.value        == "terminal"
 
 
+def test_initial_state_has_report_and_coverage_fields() -> None:
+    # T2: state carries L3 verdict/report fields (all None) + coverage scalars (all 0).
+    st = make_initial_state("example.com", IndicatorType.domain, "i1", 3)
+    for k in ("verdict", "confidence", "risk_score", "risk_level", "report"):
+        assert k in st and st[k] is None, f"expected {k!r} to be None in initial state"
+    assert st["eligible_source_count"] == 0
+    assert st["successful_source_count"] == 0
+    assert st["successful_verdict_capable_count"] == 0
+    assert st["source_coverage"] == 0.0
+
+
 def test_routing_intent_phases_are_distinct_from_completion_phases() -> None:
     intent = {
         OrchestratorPhase.to_executor.value,

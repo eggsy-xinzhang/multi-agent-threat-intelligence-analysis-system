@@ -46,6 +46,27 @@ class Verdict(str, Enum):
     unknown = "unknown"
 
 
+class SourceSignalVerdict(str, Enum):
+    """Per-source signal verdict (D3a). Distinct from the system-level `Verdict`: a single
+    source may report `harmless` (e.g. a VT "harmless" vote), which the final `Verdict` lacks.
+    Keeping the two types separate stops a raw source vote masquerading as the system verdict."""
+
+    malicious = "malicious"
+    suspicious = "suspicious"
+    benign = "benign"
+    harmless = "harmless"
+    unknown = "unknown"
+
+
+class RiskLevel(str, Enum):
+    """Presentation severity band over `risk_score` (D5). Derived independently of `Verdict`."""
+
+    low = "low"
+    medium = "medium"
+    high = "high"
+    critical = "critical"
+
+
 class InvestigationStatus(str, Enum):
     running = "running"
     completed = "completed"
@@ -117,6 +138,38 @@ class ReasoningResult(BaseModel):
     rationale: str = ""
 
 
+class FactorScore(BaseModel):
+    """One rubric factor's traceable contribution to `risk_score` (D3/D6)."""
+
+    name: str                              # rubric factor name (D3)
+    value: float                           # [0,1] factor input
+    weight: float                          # RENORMALIZED active weight actually used (not raw seed, D3)
+    contribution: float                    # value * weight (or negative for conflict_penalty)
+    evidence_refs: list[str] = Field(default_factory=list)  # evidence ids this factor derived from
+
+
+class Claim(BaseModel):
+    """A human-readable claim grounded in >=1 existing evidence id (D7)."""
+
+    text: str
+    evidence_refs: list[str]               # >=1 existing evidence id (grounding-enforced, D7)
+
+
+class ReportContent(BaseModel):
+    """The authoritative L3 report (D6). Persisted as JSON in ReportRow.content."""
+
+    verdict: Verdict                       # D5 — deterministic from risk_score + confidence
+    confidence: float                      # D4 — deterministic formula
+    risk_score: float                      # D3 — deterministic rubric sum
+    risk_level: RiskLevel                  # D5 — thresholds over risk_score
+    risk_factors: list[FactorScore] = Field(default_factory=list)  # D3 — full rubric breakdown
+    evidence_claims: list[Claim] = Field(default_factory=list)     # rule floor; LLM may enrich (grounded)
+    evidence_refs: list[str] = Field(default_factory=list)         # union of all referenced evidence ids
+    gaps: list[str] = Field(default_factory=list)                  # Reasoning (rule or llm)
+    recommended_actions: list[str] = Field(default_factory=list)   # L3: direct alias of recommended_next
+    rationale: str = ""                    # narrative — rule string or validated LLM text
+
+
 class InvestigationResult(BaseModel):
     """Completed investigation snapshot returned to the caller."""
 
@@ -128,6 +181,12 @@ class InvestigationResult(BaseModel):
     logs: list[AgentLog]
     iterations: int = 0
     stop_reason: str | None = None
+    # L3 terminal facts — scalar mirrors of the report (D9). None for B0/B1 and pre-report runs.
+    verdict: str | None = None
+    confidence: float | None = None
+    risk_score: float | None = None
+    risk_level: str | None = None
+    report: ReportContent | None = None
 
 
 class SourcePlan(BaseModel):

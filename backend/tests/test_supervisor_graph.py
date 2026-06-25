@@ -34,6 +34,11 @@ class TestSupervisorGraph:
         assert r.iterations >= 1
         assert r.stop_reason is not None
         assert len(r.evidence) >= 1
+        assert r.report is not None
+        assert r.verdict == r.report.verdict.value
+        assert r.confidence == r.report.confidence
+        assert r.risk_score == r.report.risk_score
+        assert r.risk_level == r.report.risk_level.value
 
     def test_graph_step_order_is_total_and_strict(self, tmp_db_store, mock_fetchers):
         # The shared _next_step counter gives one global monotonic order across all
@@ -73,7 +78,7 @@ class TestSupervisorGraph:
     def test_orchestrator_is_investigation_level_only(self, tmp_db_store, mock_fetchers):
         r = run_supervisor_system("example.com", store=tmp_db_store)
         orch_actions = {l.action for l in r.logs if l.component == "orchestrator"}
-        assert orch_actions <= {"plan", "route", "stop", "strategic_pivot_considered"}
+        assert orch_actions <= {"plan", "route", "stop", "strategic_pivot_considered", "report_finalized"}
 
     def test_decision_trail_has_three_roles(self, tmp_db_store, mock_fetchers):
         r = run_supervisor_system("example.com", store=tmp_db_store)

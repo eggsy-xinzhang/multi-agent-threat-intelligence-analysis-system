@@ -1,0 +1,34 @@
+{
+  "query_status": "ok",
+  "urlhaus_reference": "https://urlhaus.abuse.ch/host/222.139.40.145/",
+  "firstseen": "2026-06-24 10:32:05 UTC",
+  "url_count": "2",
+  "urls": [
+    {
+      "url": "http://222.139.40.145:52708/i",
+      "url_status": "offline",
+      "threat": "malware_download",
+      "tags": [
+        "32-bit",
+        "elf",
+        "mips",
+        "Mozi"
+      ],
+      "date_added": "2026-06-24 10:57:23 UTC",
+      "urlhaus_reference": "https://urlhaus.abuse.ch/url/3875483/"
+    },
+    {
+      "url": "http://222.139.40.145:52708/bin.sh",
+      "url_status": "offline",
+      "threat": "malware_download",
+      "tags": [
+        "32-bit",
+        "elf",
+        "mips",
+        "Mozi"
+      ],
+      "date_added": "2026-06-24 10:32:25 UTC",
+      "urlhaus_reference": "https://urlhaus.abuse.ch/url/3875480/"
+    }
+  ]
+}

@@ -1,3 +1,5 @@
+# 它在架构里的作用：把 LLM 当成一个可替换、可监控、可失败、输出必须受控的外部服务。
+
 from __future__ import annotations
 
 import json

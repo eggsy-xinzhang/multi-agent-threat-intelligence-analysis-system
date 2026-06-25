@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -22,6 +22,11 @@ class InvestigationRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
     iterations: Mapped[int] = mapped_column(Integer, default=0)
     stop_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    # L3 terminal scalars (D9) — nullable; B0/B1 leave them NULL.
+    verdict: Mapped[str | None] = mapped_column(String, nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    risk_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    risk_level: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class EvidenceRow(Base):
@@ -56,11 +61,18 @@ class ClaimRow(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     investigation_id: Mapped[str] = mapped_column(String, ForeignKey("investigations.id"))
     text: Mapped[str] = mapped_column(Text)
+    # L3: read-side denormalized projection of ReportContent.evidence_claims (D9), not source of truth.
+    evidence_refs: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
 
 class ReportRow(Base):
     __tablename__ = "reports"
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
-    investigation_id: Mapped[str] = mapped_column(String, ForeignKey("investigations.id"))
+    # UNIQUE: one report per investigation; save_report upserts on this (D9).
+    investigation_id: Mapped[str] = mapped_column(
+        String, ForeignKey("investigations.id"), unique=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime)
+    # Full serialized ReportContent JSON — the authoritative source of truth (D9).
+    content: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

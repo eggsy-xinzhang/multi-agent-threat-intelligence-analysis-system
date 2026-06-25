@@ -75,11 +75,6 @@
 - **预留**：`RiskAssessment`、`FactorScore`、`Claim`、`ReportContent`、confidence calibration fields。
 - **不要做**：最终 holdout 评估、PDF/HTML 优化、把 confidence 完全交给 LLM。
 
-### L3.5 — 模型验证 checkpoint
-- **目标**：在 dev set 上选择最终主模型。
-- **DoD**：比较 Qwen / Llama 3 / Mistral 的 schema 合规率、推理质量、证据 grounding、延迟/显存与稳定性｜冻结 final model 与 decoding 参数。
-- **不要做**：在 holdout 上试模型或调 prompt/参数。
-
 ### L4 — Adaptive Planner（RQ1 主战场）
 - **目标**：证明不是固定 pipeline。
 - **DoD**：early stop｜targeted gap filling｜pivot｜uncertain｜stop_reason｜per-iteration confidence｜前端展示决策/pivot 轨迹｜eval 可算 RQ1 指标。

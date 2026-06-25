@@ -3,6 +3,7 @@ sources:
     tier: 1
     supported_types: [ip, domain]
     requires_key: false
+    api_key_env: ~
     enabled: true
     timeout: 5
 
@@ -10,6 +11,7 @@ sources:
     tier: 1
     supported_types: [ip, domain]
     requires_key: false
+    api_key_env: ~
     enabled: true
     timeout: 10
 
@@ -17,33 +19,38 @@ sources:
     tier: 1
     supported_types: [ip]
     requires_key: true
-    enabled: false
+    api_key_env: ABUSEIPDB_API_KEY 
+    enabled: True
     timeout: 10
 
   - name: urlhaus
     tier: 1
     supported_types: [domain, url]
     requires_key: true
+    api_key_env: URLHAUS_API_KEY
     enabled: false
     timeout: 10
 
   - name: virustotal
     tier: 2
-    supported_types: [ip, domain, url, hash]
+    supported_types: [ip, domain]
     requires_key: true
-    enabled: false
+    api_key_env: VIRUSTOTAL_API_KEY
+    enabled: true
     timeout: 15
 
   - name: otx
     tier: 2
-    supported_types: [ip, domain, hash]
+    supported_types: [ip, domain]
     requires_key: true
-    enabled: false
+    api_key_env: OTX_API_KEY
+    enabled: true
     timeout: 15
 
   - name: shodan
     tier: 2
     supported_types: [ip]
     requires_key: true
+    api_key_env: SHODAN_API_KEY
     enabled: false
     timeout: 10

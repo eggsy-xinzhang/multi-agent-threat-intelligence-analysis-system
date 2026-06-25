@@ -133,3 +133,40 @@ def test_post_investigation_has_new_fields(client: TestClient, mock_fetchers) ->
     assert "iterations" in data and "stop_reason" in data
     assert data["iterations"] >= 1
     assert data["stop_reason"] is not None
+
+
+# ---------------------------------------------------------------------------
+# T6 — verdict scalars + GET /report endpoint
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("no_default_db")
+def test_post_investigation_has_verdict(client: TestClient, mock_fetchers) -> None:
+    resp = client.post("/api/v1/investigations", json={"indicator": "example.com"})
+    assert resp.status_code == 201
+    data = resp.json()
+    # L3 system runner always produces verdict + confidence (may be unknown/low for context-only)
+    assert "verdict" in data
+    assert "confidence" in data
+    assert "risk_score" in data
+    assert "risk_level" in data
+
+
+@pytest.mark.usefixtures("no_default_db")
+def test_get_report(client: TestClient, mock_fetchers) -> None:
+    post = client.post("/api/v1/investigations", json={"indicator": "example.com"})
+    assert post.status_code == 201
+    inv_id = post.json()["id"]
+
+    rep = client.get(f"/api/v1/investigations/{inv_id}/report")
+    assert rep.status_code == 200
+    body = rep.json()
+    assert "evidence_claims" in body
+    assert "verdict" in body
+    assert "risk_score" in body
+    assert "rationale" in body
+
+
+def test_get_report_not_found(client: TestClient) -> None:
+    resp = client.get("/api/v1/investigations/no-such-id/report")
+    assert resp.status_code == 404

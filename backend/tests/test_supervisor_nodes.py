@@ -9,7 +9,7 @@ from app.agents.executor import make_executor_node
 from app.agents.orchestrator import make_orchestrator_node, route_from_orchestrator
 from app.agents.reasoning import _validate_reasoning_output, make_reasoning_node
 from app.agents.state import OrchestratorPhase, SupervisorState, make_initial_state
-from app.core.config import AppConfig, LLMConfig, LoggingConfig, ReasoningConfig
+from app.core.config import AppConfig, LLMConfig, LoggingConfig, ReasoningConfig, get_config
 from app.models import Evidence, IndicatorType, Source
 from app.osint.registry import SourceConfig, SourcePlan
 
@@ -131,7 +131,7 @@ class TestOrchestrator:
 
     def test_orchestrator_actions_are_investigation_level(self, tmp_db_store):
         # Run all three entry phases and collect every logged action.
-        allowed = {"plan", "route", "stop", "strategic_pivot_considered"}
+        allowed = {"plan", "route", "stop", "strategic_pivot_considered", "report_finalized"}
         node = make_orchestrator_node(tmp_db_store)
 
         node(_base_state())
@@ -300,16 +300,251 @@ class TestExecutor:
 
 
 # ---------------------------------------------------------------------------
+# T2 tests: D3a summary shape, signal persistence, coverage scalars
+# ---------------------------------------------------------------------------
+
+
+def _src(
+    name: str,
+    *,
+    enabled: bool = True,
+    requires_key: bool = False,
+    api_key_env: str | None = None,
+) -> SourceConfig:
+    return SourceConfig(
+        name=name, tier=1, supported_types=["ip", "domain"],
+        requires_key=requires_key, enabled=enabled, timeout=5,
+        api_key_env=api_key_env,
+    )
+
+
+def _registry_with(configs: list[SourceConfig]):
+    """Lightweight registry stub from an explicit list of SourceConfigs."""
+    from app.models import SourcePlan
+
+    class _R:
+        def __init__(self) -> None:
+            self._cfgs = {Source(c.name): c for c in configs}
+
+        def plan_for(self, t: IndicatorType) -> SourcePlan:
+            return SourcePlan(indicator="", type=t, sources=list(self._cfgs))
+
+        def config_for(self, source: Source) -> SourceConfig:
+            return self._cfgs[source]
+
+        @property
+        def source_names(self) -> list[str]:
+            return [s.value for s in self._cfgs]
+
+    return _R()
+
+
+class TestExecutorT2:
+
+    def test_executor_summary_is_d3a_shaped(self, tmp_db_store, mock_registry, mock_fetchers):
+        node = make_executor_node(tmp_db_store, mock_registry)
+        result = node(_domain_state())
+        s = result["evidence_summaries"][0]
+        for key in ("evidence_id", "source", "source_score", "source_verdict", "signal_time",
+                    "categories", "entity_type", "entity_value", "entity_role"):
+            assert key in s, f"D3a field {key!r} missing from summary"
+        # context source: no maliciousness signal
+        assert s["source_score"] is None
+        assert s["signal_time"] is None
+        assert s["entity_role"] in ("primary", "pivot")
+
+    def test_d3a_signal_is_persisted_in_evidence_normalized(
+        self, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        # P1 fix: signal must survive in DB, not only in transient state.
+        node = make_executor_node(tmp_db_store, mock_registry)
+        node(_domain_state())
+        ev = tmp_db_store.get_evidence(INV_ID)[0]
+        sig = ev.normalized["signal"]
+        for key in ("source_score", "source_verdict", "signal_time", "categories",
+                    "entity_type", "entity_value", "entity_role"):
+            assert key in sig, f"D3a signal key {key!r} not persisted in Evidence.normalized"
+
+    def test_entity_role_primary_for_direct_target(
+        self, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        node = make_executor_node(tmp_db_store, mock_registry)
+        result = node(_ip_state())
+        primary = [s for s in result["evidence_summaries"] if s.get("entity_role") == "primary"]
+        assert len(primary) > 0
+
+    def test_entity_role_pivot_for_pivoted_ip(
+        self, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        # domain → DNS resolves → IP queries are pivot
+        node = make_executor_node(tmp_db_store, mock_registry)
+        result = node(_domain_state())
+        pivot = [s for s in result["evidence_summaries"] if s.get("entity_role") == "pivot"]
+        assert len(pivot) > 0, "No pivot summaries produced after domain→IP local pivot"
+
+    def test_executor_writes_coverage_scalars(
+        self, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        # dns + whois both enabled, no key required → eligible = 2, both succeed
+        node = make_executor_node(tmp_db_store, mock_registry)
+        result = node(_domain_state())
+        assert result["eligible_source_count"] >= 1
+        assert 0.0 <= result["source_coverage"] <= 1.0
+        assert result["successful_source_count"] <= result["eligible_source_count"]
+        # dns/whois are context sources → successful_verdict_capable_count stays 0
+        assert result["successful_verdict_capable_count"] == 0
+
+    def test_coverage_excludes_key_gated_source_without_key(
+        self, tmp_db_store, mock_fetchers, monkeypatch
+    ):
+        # virustotal requires a key; without one it is not callable → excluded from denominator.
+        monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+        reg = _registry_with([
+            _src("dns"),
+            _src("whois"),
+            _src("virustotal", requires_key=True, api_key_env="VIRUSTOTAL_API_KEY"),
+            # VIRUSTOTAL_API_KEY is NOT set → not callable
+        ])
+        node = make_executor_node(tmp_db_store, reg)
+        result = node(_ip_state())
+        assert result["eligible_source_count"] == 2          # dns + whois only
+        assert "virustotal" not in {s["source"] for s in result["evidence_summaries"]}
+
+    def test_coverage_stays_le_one_when_key_gated_source_callable(
+        self, tmp_db_store, mock_fetchers_vc, monkeypatch
+    ):
+        # 🔴 fix: key-gated source WITH a key must be in BOTH numerator AND denominator.
+        monkeypatch.setenv("ABUSEIPDB_API_KEY", "test-key")
+        reg = _registry_with([
+            _src("dns"),
+            _src("whois"),
+            _src("abuseipdb", requires_key=True, api_key_env="ABUSEIPDB_API_KEY"),
+        ])
+        node = make_executor_node(tmp_db_store, reg)
+        result = node(_ip_state())
+        assert result["eligible_source_count"] == 3          # abuseipdb now counted
+        assert 0.0 <= result["source_coverage"] <= 1.0       # invariant holds
+        assert result["successful_verdict_capable_count"] >= 1  # abuseipdb is vc
+
+    def test_executor_raises_on_verdict_capable_adapter_missing_score(
+        self, tmp_db_store, monkeypatch
+    ):
+        # 🔴 fix: vc adapter returning success with null source_score is a loud error.
+        from app.agents.executor import AdapterContractError
+
+        class _NoSignalFetcher:
+            def fetch(self, value: str, inv_id: str) -> Evidence:
+                return Evidence(
+                    investigation_id=inv_id,
+                    source=Source.abuseipdb,
+                    normalized={"signal": {}},   # TI half missing — source_score is None
+                )
+
+        monkeypatch.setenv("ABUSEIPDB_API_KEY", "test-key")
+        monkeypatch.setattr(
+            "app.agents.executor.FETCHERS",
+            {Source.abuseipdb: _NoSignalFetcher()},
+        )
+        reg = _registry_with([
+            _src("abuseipdb", requires_key=True, api_key_env="ABUSEIPDB_API_KEY"),
+        ])
+        with pytest.raises(AdapterContractError):
+            make_executor_node(tmp_db_store, reg)(_ip_state())
+
+    def test_executor_fills_ti_half_for_adapter_without_signal(
+        self, tmp_db_store, mock_registry, monkeypatch
+    ):
+        # P1: real adapters (dns, whois) don't write signal; Executor must fill TI half defaults.
+        class _NoSignalFetcher:
+            def fetch(self, value: str, inv_id: str) -> Evidence:
+                # Mimics real DnsFetcher: no "signal" key in normalized.
+                return Evidence(
+                    investigation_id=inv_id,
+                    source=Source.dns,
+                    normalized={"a_records": ["1.2.3.4"], "resolves": True},
+                )
+
+        monkeypatch.setattr(
+            "app.agents.executor.FETCHERS",
+            {Source.dns: _NoSignalFetcher(), Source.whois: _NoSignalFetcher()},
+        )
+        result = make_executor_node(tmp_db_store, mock_registry)(_ip_state())
+        s = result["evidence_summaries"][0]
+        # Executor must supply all TI half defaults even when adapter didn't write signal.
+        assert "source_score" in s
+        assert "source_verdict" in s
+        assert s["source_verdict"] == "unknown"
+        assert "signal_time" in s
+        assert "categories" in s and s["categories"] == []
+
+    def test_executor_raises_on_directional_contradiction_adverse_score_zero(
+        self, tmp_db_store, monkeypatch
+    ):
+        # P2: vc adapter emitting source_verdict="malicious" + source_score=0.0 is a sign-flip.
+        from app.agents.executor import AdapterContractError
+
+        class _MaliciousButZero:
+            def fetch(self, value: str, inv_id: str) -> Evidence:
+                return Evidence(
+                    investigation_id=inv_id,
+                    source=Source.abuseipdb,
+                    normalized={"signal": {
+                        "source_score": 0.0,
+                        "source_verdict": "malicious",
+                        "signal_time": None,
+                        "categories": [],
+                    }},
+                )
+
+        monkeypatch.setenv("ABUSEIPDB_API_KEY", "test-key")
+        monkeypatch.setattr(
+            "app.agents.executor.FETCHERS",
+            {Source.abuseipdb: _MaliciousButZero()},
+        )
+        reg = _registry_with([_src("abuseipdb", requires_key=True, api_key_env="ABUSEIPDB_API_KEY")])
+        with pytest.raises(AdapterContractError, match="contradicts source_score"):
+            make_executor_node(tmp_db_store, reg)(_ip_state())
+
+    def test_executor_raises_when_benign_from_non_benign_capable_source(
+        self, tmp_db_store, monkeypatch
+    ):
+        # P2: benign_capable is empty in L3; any source returning source_verdict="benign" is a violation.
+        from app.agents.executor import AdapterContractError
+
+        class _BenignFetcher:
+            def fetch(self, value: str, inv_id: str) -> Evidence:
+                return Evidence(
+                    investigation_id=inv_id,
+                    source=Source.abuseipdb,
+                    normalized={"signal": {
+                        "source_score": 0.0,
+                        "source_verdict": "benign",
+                        "signal_time": None,
+                        "categories": [],
+                    }},
+                )
+
+        monkeypatch.setenv("ABUSEIPDB_API_KEY", "test-key")
+        monkeypatch.setattr(
+            "app.agents.executor.FETCHERS",
+            {Source.abuseipdb: _BenignFetcher()},
+        )
+        reg = _registry_with([_src("abuseipdb", requires_key=True, api_key_env="ABUSEIPDB_API_KEY")])
+        with pytest.raises(AdapterContractError, match="benign_capable allowlist"):
+            make_executor_node(tmp_db_store, reg)(_ip_state())
+
+
+# ---------------------------------------------------------------------------
 # Helpers shared by TestReasoning
 # ---------------------------------------------------------------------------
 
 R_INV_ID = "r-inv-1"
 
-_DNS_OK_SUMMARY    = {"source": "dns",   "error": None,       "normalized": {"a_records": ["1.2.3.4"]}, "derived_from": None}
-_WHOIS_OK_SUMMARY  = {"source": "whois", "error": None,       "normalized": {"registrar": "ACME"},      "derived_from": None}
-_DNS_ERR_SUMMARY   = {"source": "dns",   "error": "timeout",  "normalized": {},                          "derived_from": None}
-_WHOIS_ERR_SUMMARY = {"source": "whois", "error": "RDAP 500", "normalized": {},                          "derived_from": None}
-_PIVOT_ERR_SUMMARY = {"source": "dns",   "error": "timeout",  "normalized": {},                          "derived_from": "example.com"}
+_DNS_OK_SUMMARY    = {"evidence_id": "e-dns",   "source": "dns",   "error": None,       "source_score": None, "source_verdict": "unknown", "signal_time": None, "categories": [], "entity_type": "domain", "entity_value": "example.com", "entity_role": "primary", "normalized": {"a_records": ["1.2.3.4"]}, "derived_from": None}
+_WHOIS_OK_SUMMARY  = {"evidence_id": "e-whois", "source": "whois", "error": None,       "source_score": None, "source_verdict": "unknown", "signal_time": None, "categories": [], "entity_type": "domain", "entity_value": "example.com", "entity_role": "primary", "normalized": {"registrar": "ACME"},      "derived_from": None}
+_DNS_ERR_SUMMARY   = {"evidence_id": "e-dns-e", "source": "dns",   "error": "timeout",  "source_score": None, "source_verdict": "unknown", "signal_time": None, "categories": [], "entity_type": "domain", "entity_value": "example.com", "entity_role": "primary", "normalized": {},                          "derived_from": None}
+_WHOIS_ERR_SUMMARY = {"evidence_id": "e-who-e", "source": "whois", "error": "RDAP 500", "source_score": None, "source_verdict": "unknown", "signal_time": None, "categories": [], "entity_type": "domain", "entity_value": "example.com", "entity_role": "primary", "normalized": {},                          "derived_from": None}
+_PIVOT_ERR_SUMMARY = {"evidence_id": "e-piv",   "source": "dns",   "error": "timeout",  "source_score": None, "source_verdict": "unknown", "signal_time": None, "categories": [], "entity_type": "ip",     "entity_value": "1.2.3.4",    "entity_role": "pivot",   "normalized": {},                          "derived_from": "example.com"}
 
 
 def _r_state(**overrides) -> SupervisorState:
@@ -345,6 +580,15 @@ class _RaisingMapping:
 
 
 class TestReasoning:
+
+    @pytest.fixture(autouse=True)
+    def _pin_rule_mode(self, monkeypatch):
+        # These exercise the deterministic _rule_assess path. Pin reasoning to rule
+        # mode so they never reach the live LLM through the ambient config.yaml
+        # (which is mode=llm). Tests that need the LLM path override this with their
+        # own get_config patch, which wins because it is applied after this one.
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="rule"))
 
     def test_reasoning_stop_signal_two_successful(self, tmp_db_store):
         result = make_reasoning_node(tmp_db_store)(_two_successful())
@@ -513,7 +757,9 @@ class TestReasoning:
 
         # Falls back to rule: evidence_count=2, gaps=[] → stop_signal=True
         assert result["stop_signal"] is True
-        assert "confidence" not in result
+        # T3: confidence is now set deterministically; LLM's fake value (0.99) must not appear.
+        assert isinstance(result["confidence"], float)
+        assert result["confidence"] != 0.99
         fallback_logs = [
             l for l in tmp_db_store.get_logs(R_INV_ID)
             if l.component == "reasoning" and l.action == "llm_fallback"
@@ -718,3 +964,385 @@ class TestValidateReasoningOutput:
             _validate_reasoning_output({
                 "gaps": [], "recommended_next": [], "rationale": "  ",
             })
+
+
+# ---------------------------------------------------------------------------
+# T3 — Reasoning node: verdict + grounded report
+# ---------------------------------------------------------------------------
+
+# vc-source summaries used across T3 tests
+_ABUSEIPDB_ZERO = {
+    "evidence_id": "e-ab", "source": "abuseipdb", "error": None,
+    "source_score": 0.0, "source_verdict": "unknown", "signal_time": None, "categories": [],
+    "entity_type": "ip", "entity_value": "1.2.3.4", "entity_role": "primary",
+    "normalized": {}, "derived_from": None,
+}
+_VT_ZERO = {
+    "evidence_id": "e-vt", "source": "virustotal", "error": None,
+    "source_score": 0.0, "source_verdict": "unknown", "signal_time": None, "categories": [],
+    "entity_type": "ip", "entity_value": "1.2.3.4", "entity_role": "primary",
+    "normalized": {}, "derived_from": None,
+}
+_ABUSEIPDB_STALE_MAL = {
+    "evidence_id": "e-ab-m", "source": "abuseipdb", "error": None,
+    "source_score": 0.5, "source_verdict": "malicious",
+    "signal_time": "2020-01-01T00:00:00", "categories": ["hacking"],
+    "entity_type": "ip", "entity_value": "1.2.3.4", "entity_role": "primary",
+    "normalized": {}, "derived_from": None,
+}
+_ABUSEIPDB_HARMLESS = {
+    "evidence_id": "e-ab-h", "source": "abuseipdb", "error": None,
+    "source_score": 0.0, "source_verdict": "harmless", "signal_time": None, "categories": [],
+    "entity_type": "ip", "entity_value": "1.2.3.4", "entity_role": "primary",
+    "normalized": {}, "derived_from": None,
+}
+_VT_STALE_SUS = {
+    "evidence_id": "e-vt-s", "source": "virustotal", "error": None,
+    "source_score": 0.1, "source_verdict": "suspicious",
+    "signal_time": "2020-01-01T00:00:00", "categories": [],
+    "entity_type": "ip", "entity_value": "1.2.3.4", "entity_role": "primary",
+    "normalized": {}, "derived_from": None,
+}
+
+
+def _t3_state(**overrides) -> SupervisorState:
+    s = make_initial_state("1.2.3.4", IndicatorType.ip, R_INV_ID, 3)
+    s.update(overrides)  # type: ignore[typeddict-item]
+    return s
+
+
+class TestReasoningT3:
+
+    def test_context_only_clean_case_is_unknown(self, tmp_db_store):
+        # dns+whois only: context sources, reliability=0 → confidence=0 < floor → unknown.
+        r = make_reasoning_node(tmp_db_store)(_two_successful())
+        assert r["verdict"] == "unknown"
+        assert isinstance(r["risk_score"], float)
+        # claim floor is ALWAYS present (D7).
+        claims = r["report"]["evidence_claims"]
+        assert claims
+        assert all(c["evidence_refs"] for c in claims)
+
+    def test_single_no_report_vc_source_stays_unknown(self, tmp_db_store):
+        # ONE vc source returning "no reports" (score=0 → source_verdict=unknown):
+        # successful_vc=1 < min_vc_sources=2 → benign_coverage=False → verdict=unknown.
+        state = _t3_state(
+            evidence_count=1,
+            evidence_summaries=[_ABUSEIPDB_ZERO],
+            executor_report={"local_pivot_performed": False},
+            source_coverage=0.5,
+            successful_verdict_capable_count=1,
+        )
+        r = make_reasoning_node(tmp_db_store)(state)
+        assert r["verdict"] == "unknown"
+
+    def test_benign_needs_corroborated_coverage(self, tmp_db_store):
+        # Two vc sources, no adverse, coverage=1.0, vc_count=2 → benign gate met → benign.
+        state = _t3_state(
+            evidence_count=2,
+            evidence_summaries=[_ABUSEIPDB_ZERO, _VT_ZERO],
+            executor_report={"local_pivot_performed": False},
+            source_coverage=1.0,
+            successful_verdict_capable_count=2,
+        )
+        r = make_reasoning_node(tmp_db_store)(state)
+        assert r["verdict"] == "benign"
+
+    def test_stale_malicious_vetoes_benign_coverage(self, tmp_db_store):
+        # Stale malicious vc signal (recency≈0) → risk_score below T_SUS, BUT no_vc_adverse=False
+        # → benign_support=False → verdict is unknown/suspicious but NOT benign.
+        scoring_cfg = get_config().scoring
+        state = _t3_state(
+            evidence_count=2,
+            evidence_summaries=[_ABUSEIPDB_STALE_MAL, _VT_ZERO],
+            executor_report={"local_pivot_performed": False},
+            source_coverage=1.0,
+            successful_verdict_capable_count=2,
+        )
+        r = make_reasoning_node(tmp_db_store)(state)
+        assert r["risk_score"] < scoring_cfg.thresholds.suspicious   # stale signal → low score
+        assert r["verdict"] != "benign"                              # adverse veto holds
+        assert r["verdict"] in ("unknown", "suspicious")
+
+    def test_adverse_vetoes_benign_signal_path_too(self, tmp_db_store):
+        # A "harmless" signal from vc#1 (not in benign_capable → benign_signal=False in L3)
+        # plus a stale suspicious from vc#2 → no_vc_adverse=False → verdict NOT benign.
+        state = _t3_state(
+            evidence_count=2,
+            evidence_summaries=[_ABUSEIPDB_HARMLESS, _VT_STALE_SUS],
+            executor_report={"local_pivot_performed": False},
+            source_coverage=1.0,
+            successful_verdict_capable_count=2,
+        )
+        r = make_reasoning_node(tmp_db_store)(state)
+        assert r["verdict"] != "benign"
+
+    def test_report_always_has_claim_floor(self, tmp_db_store):
+        # Rule mode: floor claims must appear in report even with zero LLM activity.
+        r = make_reasoning_node(tmp_db_store)(_two_successful())
+        claims = r["report"]["evidence_claims"]
+        assert len(claims) >= 2                              # one per successful source
+        assert all(c["evidence_refs"] for c in claims)      # all grounded
+
+    def test_llm_cannot_set_verdict_via_claims_call(self, monkeypatch, tmp_db_store):
+        # Claims LLM returns forbidden keys (verdict, confidence) → allowlist fails →
+        # fallback to floor; verdict stays deterministic.
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr(
+            "app.agents.reasoning.complete_json",
+            lambda msgs, config=None: TestReasoningT3._fake_llm(
+                {"verdict": "malicious", "confidence": 0.99,
+                 "claims": [], "rationale": "bad output"}
+            ),
+        )
+        r = make_reasoning_node(tmp_db_store)(_two_successful())
+        # Verdict is deterministic regardless of what the LLM said.
+        assert r["verdict"] in ("unknown", "benign", "suspicious", "malicious")
+        assert r["verdict"] != "malicious"    # no vc signal → can't be malicious
+        fallback_logs = [
+            l for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning" and l.action == "llm_fallback"
+        ]
+        assert fallback_logs
+
+    def test_llm_drops_ungrounded_claim_uses_floor(self, monkeypatch, tmp_db_store):
+        # Claims LLM cites a ghost evidence_id → check_claims drops it →
+        # grounding_fallback logged → floor is used (always present, D7).
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+
+        call_n = {"n": 0}
+
+        def _side_effect(msgs, config=None):
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                # First call = assess call → valid
+                return TestReasoningT3._fake_llm({
+                    "gaps": [], "recommended_next": [], "rationale": "ok",
+                })
+            # Second call = claims call → valid shape but ghost evidence_id
+            return TestReasoningT3._fake_llm({
+                "claims": [{"text": "Claim with ghost ref", "evidence_refs": ["ghost-id-999"]}],
+                "rationale": "Some analysis.",
+            })
+
+        monkeypatch.setattr("app.agents.reasoning.complete_json", _side_effect)
+
+        r = make_reasoning_node(tmp_db_store)(_two_successful())
+        grounding_logs = [
+            l for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "reasoning" and l.action == "grounding_fallback"
+        ]
+        assert grounding_logs                               # ghost ref dropped → logged
+        claims = r["report"]["evidence_claims"]
+        assert claims                                       # floor is always present
+        # P1 fix: claims_rationale is discarded when all claims are ungrounded;
+        # rationale must come from the assess call ("ok"), not from the ghost-ref claims call.
+        assert r["rationale"] == "ok"
+        assert r["rationale"] != "Some analysis."
+
+    def test_empty_claims_list_does_not_overwrite_rationale(self, monkeypatch, tmp_db_store):
+        # LLM returns claims=[] with a rationale → no claim survived → rationale must NOT
+        # overwrite the assess rationale (the "≥1 claim" guard).
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+
+        call_n = {"n": 0}
+
+        def _side_effect(msgs, config=None):
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                return TestReasoningT3._fake_llm({
+                    "gaps": [], "recommended_next": [], "rationale": "assess rationale",
+                })
+            return TestReasoningT3._fake_llm({
+                "claims": [],   # empty — no claims to ground
+                "rationale": "claims rationale — must NOT appear",
+            })
+
+        monkeypatch.setattr("app.agents.reasoning.complete_json", _side_effect)
+
+        r = make_reasoning_node(tmp_db_store)(_two_successful())
+        assert r["rationale"] == "assess rationale"
+        assert "must NOT appear" not in r["rationale"]
+
+    def test_still_reads_no_db(self, tmp_db_store):
+        # Behavioral boundary (L2a/L2b guard intact): Reasoning must not call get_evidence.
+        boom = lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("Reasoning read the DB")
+        )
+        tmp_db_store.get_evidence = boom  # type: ignore[method-assign]
+        make_reasoning_node(tmp_db_store)(_two_successful())  # must not raise
+
+    @staticmethod
+    def _fake_llm(data: dict):
+        class R:
+            def __init__(self, d: dict) -> None:
+                self.data = d
+                self.model = "fake"
+                self.latency_ms = 1.0
+                self.prompt_tokens = 1
+                self.completion_tokens = 1
+        return R(data)
+
+
+# ---------------------------------------------------------------------------
+# T4 — Orchestrator terminal: report persistence + failure-path wrapper
+# ---------------------------------------------------------------------------
+
+from app.agents.graph import run_supervisor_system
+from app.models import InvestigationStatus
+from app.agents.executor import AdapterContractError
+
+# Minimal valid ReportContent dict for Orchestrator terminal tests.
+_MINIMAL_REPORT_DICT: dict = {
+    "verdict": "unknown",
+    "confidence": 0.0,
+    "risk_score": 0.0,
+    "risk_level": "low",
+    "risk_factors": [],
+    "evidence_claims": [],
+    "evidence_refs": [],
+    "gaps": [],
+    "recommended_actions": [],
+    "rationale": "",
+}
+
+# Stable inv_id for system-level failure tests.
+_SYS_INV_ID = "sys-inv-t4"
+
+
+def _after_reasoning_state(*, report=_MINIMAL_REPORT_DICT, stop_signal: bool = True) -> SupervisorState:
+    s = make_initial_state("example.com", IndicatorType.domain, R_INV_ID, 3)
+    s["phase"] = OrchestratorPhase.after_reasoning.value
+    s["iteration"] = 1
+    s["stop_signal"] = stop_signal
+    s["report"] = report  # type: ignore[typeddict-item]
+    return s
+
+
+class TestOrchestratorT4:
+
+    def test_orchestrator_persists_report(self, tmp_db_store):
+        make_orchestrator_node(tmp_db_store)(_after_reasoning_state())
+        assert tmp_db_store.get_report(R_INV_ID) is not None
+
+    def test_orchestrator_logs_report_finalized(self, tmp_db_store):
+        make_orchestrator_node(tmp_db_store)(_after_reasoning_state())
+        logs = tmp_db_store.get_logs(R_INV_ID)
+        assert any(l.action == "report_finalized" for l in logs if l.component == "orchestrator")
+
+    def test_orchestrator_report_finalized_before_stop_log(self, tmp_db_store):
+        # report_finalized must appear before stop in the log stream.
+        make_orchestrator_node(tmp_db_store)(_after_reasoning_state())
+        logs = [l for l in tmp_db_store.get_logs(R_INV_ID) if l.component == "orchestrator"]
+        actions = [l.action for l in sorted(logs, key=lambda l: l.step)]
+        assert actions.index("report_finalized") < actions.index("stop")
+
+    def test_orchestrator_no_report_when_state_report_is_none(self, tmp_db_store):
+        s = _after_reasoning_state(report=None)   # type: ignore[arg-type]
+        make_orchestrator_node(tmp_db_store)(s)
+        assert tmp_db_store.get_report(R_INV_ID) is None
+
+    def test_orchestrator_log_actions_are_investigation_level(self, tmp_db_store):
+        make_orchestrator_node(tmp_db_store)(_after_reasoning_state())
+        known = {"plan", "route", "stop", "strategic_pivot_considered", "report_finalized"}
+        orch_actions = {
+            l.action for l in tmp_db_store.get_logs(R_INV_ID)
+            if l.component == "orchestrator"
+        }
+        assert orch_actions.issubset(known)
+
+
+class TestAdapterContractFailurePath:
+    """System-level failure matrix: AdapterContractError must finalize status=failed."""
+
+    class _BadVcFetcher:
+        def fetch(self, value: str, inv_id: str) -> "Evidence":
+            return Evidence(
+                investigation_id=inv_id,
+                source=Source.abuseipdb,
+                normalized={"signal": {}},   # source_score=None → contract violation
+            )
+
+    class _SimpleDns:
+        def fetch(self, value: str, inv_id: str) -> "Evidence":
+            return Evidence(
+                investigation_id=inv_id,
+                source=Source.dns,
+                normalized={"a_records": [], "resolves": False},
+            )
+
+    def _patch_fetchers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "app.agents.executor.FETCHERS",
+            {
+                Source.dns: self._SimpleDns(),
+                Source.abuseipdb: self._BadVcFetcher(),
+            },
+        )
+
+    def _bad_vc_registry(self):
+        return _registry_with([
+            _src("dns"),
+            _src("abuseipdb"),   # vc source, no key required → always called
+        ])
+
+    def test_adapter_contract_violation_marks_run_failed(
+        self, tmp_db_store, monkeypatch
+    ):
+        self._patch_fetchers(monkeypatch)
+        with pytest.raises(AdapterContractError):
+            run_supervisor_system(
+                "1.2.3.4",
+                store=tmp_db_store,
+                registry=self._bad_vc_registry(),
+                investigation_id=_SYS_INV_ID,
+            )
+        inv = tmp_db_store.get_investigation(_SYS_INV_ID)
+        assert inv is not None
+        assert inv.status == InvestigationStatus.failed        # NOT left 'running'
+        assert tmp_db_store.get_report(_SYS_INV_ID) is None   # no report on failed run
+
+    def test_failed_run_logs_contract_violation(self, tmp_db_store, monkeypatch):
+        self._patch_fetchers(monkeypatch)
+        with pytest.raises(AdapterContractError):
+            run_supervisor_system(
+                "1.2.3.4",
+                store=tmp_db_store,
+                registry=self._bad_vc_registry(),
+                investigation_id=_SYS_INV_ID,
+            )
+        logs = tmp_db_store.get_logs(_SYS_INV_ID)
+        assert any(l.action == "adapter_contract_violation" for l in logs)
+
+    def test_failed_run_logs_contract_violation_after_existing_steps(
+        self, tmp_db_store, monkeypatch
+    ):
+        self._patch_fetchers(monkeypatch)
+        with pytest.raises(AdapterContractError):
+            run_supervisor_system(
+                "1.2.3.4",
+                store=tmp_db_store,
+                registry=self._bad_vc_registry(),
+                investigation_id=_SYS_INV_ID,
+            )
+        logs = tmp_db_store.get_logs(_SYS_INV_ID)
+        violation = [l for l in logs if l.action == "adapter_contract_violation"][0]
+        prior_steps = [l.step for l in logs if l.action != "adapter_contract_violation"]
+        assert prior_steps
+        assert violation.step > max(prior_steps)
+
+    def test_contract_check_runs_before_add_evidence(self, tmp_db_store, monkeypatch):
+        self._patch_fetchers(monkeypatch)
+        with pytest.raises(AdapterContractError):
+            run_supervisor_system(
+                "1.2.3.4",
+                store=tmp_db_store,
+                registry=self._bad_vc_registry(),
+                investigation_id=_SYS_INV_ID,
+            )
+        ev = tmp_db_store.get_evidence(_SYS_INV_ID)
+        # The malformed abuseipdb row must never be persisted (check precedes store.add_evidence).
+        assert all(e.source != Source.abuseipdb for e in ev)

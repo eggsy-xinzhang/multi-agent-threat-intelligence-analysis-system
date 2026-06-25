@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy import Engine
 
 from app.agents.graph import run_supervisor_system
-from app.models import InvestigationResult
+from app.models import InvestigationResult, ReportContent
 from app.service import DEFAULT_DB_URL
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore
@@ -57,3 +57,11 @@ def get_investigation_by_id(
     if result is None:
         raise HTTPException(status_code=404, detail="Investigation not found")
     return result
+
+
+@router.get("/investigations/{investigation_id}/report", response_model=ReportContent)
+def get_report(investigation_id: str, store: StoreDep) -> ReportContent:
+    report = store.get_report(investigation_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return report

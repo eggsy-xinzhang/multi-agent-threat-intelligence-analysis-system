@@ -20,7 +20,13 @@ class _FakeDns:
         return Evidence(
             investigation_id=investigation_id,
             source=Source.dns,
-            normalized={"a_records": ["1.2.3.4"], "resolves": True},
+            normalized={
+                "a_records": ["1.2.3.4"],
+                "resolves": True,
+                # TI half for context source: no maliciousness signal (D3a)
+                "signal": {"source_score": None, "source_verdict": "unknown",
+                           "signal_time": None, "categories": []},
+            },
         )
 
 
@@ -29,7 +35,25 @@ class _FakeWhois:
         return Evidence(
             investigation_id=investigation_id,
             source=Source.whois,
-            normalized={"registrar": "Fake Registrar", "country": "US"},
+            normalized={
+                "registrar": "Fake Registrar",
+                "country": "US",
+                "signal": {"source_score": None, "source_verdict": "unknown",
+                           "signal_time": None, "categories": []},
+            },
+        )
+
+
+class _FakeAbuseIPDB:
+    """Verdict-capable fake fetcher: emits a valid D3a TI half (source_score non-null)."""
+    def fetch(self, indicator: str, investigation_id: str) -> Evidence:
+        return Evidence(
+            investigation_id=investigation_id,
+            source=Source.abuseipdb,
+            normalized={
+                "signal": {"source_score": 0.0, "source_verdict": "unknown",
+                           "signal_time": None, "categories": []},
+            },
         )
 
 
@@ -53,10 +77,21 @@ def mock_fetchers(monkeypatch: pytest.MonkeyPatch):
     # app.service.FETCHERS and app.agents.executor.FETCHERS are two separate
     # references — patching only one leaves the other pointing at real network code.
     fake: dict[Source, object] = {Source.dns: _FakeDns(), Source.whois: _FakeWhois()}
-    # raising=False: app.agents.executor does not exist until T4; once it does,
-    # the patch applies normally. Tests that need executor must run after T4.
     monkeypatch.setattr("app.agents.executor.FETCHERS", fake, raising=False)
     monkeypatch.setattr("app.service.FETCHERS", fake)
+    return fake
+
+
+@pytest.fixture
+def mock_fetchers_vc(monkeypatch: pytest.MonkeyPatch):
+    """Fake fetchers including AbuseIPDB (verdict-capable) with a valid D3a signal."""
+    fake: dict[Source, object] = {
+        Source.dns: _FakeDns(),
+        Source.whois: _FakeWhois(),
+        Source.abuseipdb: _FakeAbuseIPDB(),
+    }
+    monkeypatch.setattr("app.agents.executor.FETCHERS", fake, raising=False)
+    monkeypatch.setattr("app.service.FETCHERS", fake, raising=False)
     return fake
 
 
@@ -80,7 +115,12 @@ def mock_registry():
                 requires_key=False,
                 enabled=True,
                 timeout=5,
+                api_key_env=None,
             )
+
+        @property
+        def source_names(self) -> list[str]:
+            return [Source.dns.value, Source.whois.value]
 
     return _MockRegistry()
 

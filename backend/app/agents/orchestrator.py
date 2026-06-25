@@ -3,7 +3,7 @@ from __future__ import annotations
 from langgraph.graph import END
 
 from app.agents.state import OrchestratorPhase, SupervisorState, _next_step
-from app.models import AgentLog, IndicatorType, InvestigationStatus, StopReason
+from app.models import AgentLog, IndicatorType, InvestigationStatus, ReportContent, StopReason
 from app.storage.repository import Store
 
 
@@ -72,6 +72,18 @@ def make_orchestrator_node(store: Store):
                     ))
                 stop_reason = StopReason.no_further_leads.value
                 status = InvestigationStatus.completed
+
+            # T3/T4: persist report assembled by Reasoning (when present).
+            if state.get("report") is not None:
+                report = ReportContent.model_validate(state["report"])
+                store.save_report(inv_id, report)
+                store.add_log(AgentLog(
+                    investigation_id=inv_id,
+                    step=_next_step(state),
+                    component="orchestrator",
+                    action="report_finalized",
+                    detail=f"verdict={report.verdict.value}",
+                ))
 
             store.update_agent_result(inv_id, iteration, stop_reason, status)
             store.add_log(AgentLog(

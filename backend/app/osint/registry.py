@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,17 @@ class SourceConfig:
     requires_key: bool
     enabled: bool
     timeout: int
+    api_key_env: str | None = None   # env-var name that holds the API key, if any
+
+    def key_available(self) -> bool:
+        """True when the source's API key env var is set and non-empty."""
+        if not self.requires_key:
+            return True
+        return bool(self.api_key_env and os.getenv(self.api_key_env))
+
+    def is_callable(self) -> bool:
+        """True when the source can be called right now (enabled + key available)."""
+        return self.enabled and (not self.requires_key or self.key_available())
 
 
 class SourceRegistry:
@@ -59,6 +71,7 @@ class SourceRegistry:
                 requires_key=bool(entry["requires_key"]),
                 enabled=bool(entry["enabled"]),
                 timeout=int(entry["timeout"]),
+                api_key_env=entry.get("api_key_env") or None,
             )
             self._configs[source] = cfg
             self._ordered.append(source)
@@ -85,6 +98,11 @@ class SourceRegistry:
         # Stable sort: primary key tier, secondary key preserves yaml order.
         matching.sort(key=lambda s: self._configs[s].tier)
         return SourcePlan(indicator="", type=indicator_type, sources=matching)
+
+    @property
+    def source_names(self) -> list[str]:
+        """All source names in registry declaration order, enabled and disabled."""
+        return [s.value for s in self._ordered]
 
     def config_for(self, source: Source) -> SourceConfig:
         """Return the SourceConfig for a given source, or raise KeyError."""
