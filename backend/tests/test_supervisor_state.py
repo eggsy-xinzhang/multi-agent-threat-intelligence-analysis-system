@@ -7,9 +7,9 @@ def test_make_initial_state_keys() -> None:
     required = {
         "indicator", "indicator_type", "investigation_id", "max_iterations",
         "phase", "iteration", "log_step", "current_subgoal", "queried_sources",
-        "pivot_done", "pivot_ip", "executor_report",
+        "pivot_done", "pivot_ip", "executor_report", "available_source_names",
         "evidence_count", "prev_evidence_count", "evidence_summaries",
-        "gaps", "recommended_next", "rationale", "stop_signal",
+        "gaps", "rationale", "route", "plan_reason", "report_fresh",
         "stop_reason", "status",
     }
     assert required.issubset(state.keys())
@@ -27,6 +27,9 @@ def test_initial_state_values() -> None:
     assert state["log_step"] == 0
     assert state["rationale"] == ""
     assert state["stop_reason"] is None
+    assert state["available_source_names"] == []
+    assert state["route"] == "executor"
+    assert state["report_fresh"] is False
 
 
 def test_next_step_is_monotonic() -> None:

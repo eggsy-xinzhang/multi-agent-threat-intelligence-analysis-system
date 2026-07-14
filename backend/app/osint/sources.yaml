@@ -25,10 +25,10 @@ sources:
 
   - name: urlhaus
     tier: 1
-    supported_types: [domain, url]
+    supported_types: [ip, domain, url]
     requires_key: true
     api_key_env: URLHAUS_API_KEY
-    enabled: false
+    enabled: True
     timeout: 10
 
   - name: virustotal
@@ -36,7 +36,7 @@ sources:
     supported_types: [ip, domain]
     requires_key: true
     api_key_env: VIRUSTOTAL_API_KEY
-    enabled: true
+    enabled: True
     timeout: 15
 
   - name: otx

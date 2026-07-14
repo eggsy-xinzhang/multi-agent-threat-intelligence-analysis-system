@@ -7,6 +7,7 @@ import dns.resolver
 import dns.reversename
 
 from app.models import Evidence, Source, Verdict
+from app.osint.errors import classify_error
 
 
 class DnsFetcher:
@@ -22,6 +23,7 @@ class DnsFetcher:
                 normalized={"a_records": [], "ptr": None, "resolves": False},
                 verdict=Verdict.unknown,
                 error=str(exc),
+                error_kind=classify_error(exc),
             )
 
     def _a(self, indicator: str, investigation_id: str) -> Evidence:

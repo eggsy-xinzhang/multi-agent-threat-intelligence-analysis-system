@@ -2,7 +2,30 @@
   "permissions": {
     "allow": [
       "Bash(uv run *)",
-      "Bash(uv sync *)"
+      "Bash(uv sync *)",
+      "Read(//private/tmp/**)",
+      "Bash(: waiting *)",
+      "Bash(grep -q \"^DONE$\" /tmp/t7fix_pre.out)",
+      "Bash(echo DONE)",
+      "Bash(grep -q \"^DONE$\" /tmp/t8_pre.out)",
+      "Bash(grep -q \"^DONE$\" /tmp/t8_post.out)",
+      "Bash(: waiting2 *)",
+      "Bash(grep -q \"^DONE$\" /tmp/t85_pre.out)",
+      "Bash(npm run *)",
+      "Bash(curl -s --max-time 25 -o /tmp/otx_pulse2.json -w \"%{http_code} %{time_total}s\\\\n\" \"https://otx.alienvault.com/api/v1/pulses/6a3c87415536b53bd4b50f97\")",
+      "Bash(curl -s --max-time 15 -o /dev/null -w \"%{http_code} %{time_total}s\\\\n\" \"https://otx.alienvault.com/api/v1/pulses/6a21bd3ea24ceb50ffc76437/indicators?limit=5\")",
+      "Bash(curl -s --max-time 20 -o /tmp/vt_resolutions.json -w '%{http_code} %{time_total}s\\\\n' https://www.virustotal.com/api/v3/ip_addresses/185.220.101.47/resolutions?limit=10 -H 'x-apikey: __CMDSUB_OUTPUT__')",
+      "Read(//tmp/**)",
+      "Bash(python3 -m json.tool)",
+      "Bash(python3 -c ' *)",
+      "Bash(python3 -)",
+      "Bash(python3 -c \"import json;d=json.load\\(open\\('eval/data/dev.json'\\)\\);from collections import Counter;print\\('n=',len\\(d\\)\\);print\\(Counter\\(c['label'] for c in d\\)\\);print\\('types',Counter\\(c['type'] for c in d\\)\\)\")",
+      "Bash(find frontend *)",
+      "Bash(grep -A7 '\"scripts\"' frontend/package.json)",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\" http://localhost:8000/)",
+      "Bash(npx vitest *)",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\\\\n\" http://localhost:8000/)",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\\\\n\" http://localhost:8000/docs)"
     ]
   }
 }

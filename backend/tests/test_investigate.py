@@ -168,6 +168,27 @@ def test_detect_ipv6() -> None:
     assert detect_and_validate("2001:db8::1") == IndicatorType.ip
 
 
+def test_detect_url() -> None:
+    assert detect_and_validate(
+        "https://4z0tdlyo.calvaryhospice.org/?ublib=f0a461af"
+    ) == IndicatorType.url
+
+
+def test_detect_http_url() -> None:
+    assert detect_and_validate("http://example.com/path") == IndicatorType.url
+
+
+def test_detect_bare_host_is_domain_not_url() -> None:
+    # A host WITHOUT a scheme stays a domain — url is only for scheme://host strings.
+    assert detect_and_validate("example.com") == IndicatorType.domain
+
+
+def test_detect_non_http_scheme_raises() -> None:
+    # Only http/https are URL indicators; ftp:// etc. are not supported.
+    with pytest.raises(ValueError):
+        detect_and_validate("ftp://example.com/file")
+
+
 def test_detect_invalid_raises() -> None:
     with pytest.raises(ValueError):
         detect_and_validate("not valid !!")

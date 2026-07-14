@@ -21,8 +21,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.models import Evidence, Source
+from app.osint.errors import classify_error
 
 _API_BASE = "https://otx.alienvault.com/api/v1/indicators"
+_PULSE_DETAIL_BASE = "https://otx.alienvault.com/api/v1/pulses"
 _KEY_ENV = "OTX_API_KEY"
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 _PULSE_SATURATION = 10.0   # v0; ~5 pulses → 0.5 (malicious cutoff). L3.5-calibratable.
@@ -115,6 +117,7 @@ class OTXFetcher:
                 investigation_id=investigation_id,
                 source=Source.otx,
                 error=str(exc),
+                error_kind=classify_error(exc),
             )
 
     def _call(self, indicator: str) -> dict[str, Any]:
@@ -132,3 +135,83 @@ class OTXFetcher:
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
+
+
+# L4 T10 / reviewer P1: OTX's own `type` vocabulary ("IPv4", "IPv6", "hostname", ...) does
+# NOT match the system's IndicatorType enum (ip/domain/url/hash/alert — see app/models.py).
+# If T11 ever turns a candidate straight into a subgoal's target_type, an unnormalized
+# "ipv4" would blow up IndicatorType("ipv4") or force Orchestrator to learn OTX-specific
+# vocabulary (a boundary violation — Orchestrator doesn't know about individual sources).
+# Normalize here, at the source, once. Types with no system equivalent (file hashes,
+# CVEs, etc.) pass through lowercased — T11 decides whether to act on those at all.
+_OTX_TYPE_MAP: dict[str, str] = {
+    "ipv4": "ip",
+    "ipv6": "ip",
+    "hostname": "domain",
+    "domain": "domain",
+    "url": "url",
+    "uri": "url",
+}
+
+
+def _normalize_otx_type(raw_type: Any) -> str:
+    key = str(raw_type).lower()
+    return _OTX_TYPE_MAP.get(key, key)
+
+
+def fetch_pulse_indicators(pulse_id: str, *, timeout: int = 10) -> dict[str, Any] | None:
+    """L4 T10 — fetch a pulse's full detail (public endpoint, no API key) to read its
+    `indicators` list, for the same_otx_pulse pivot relation.
+
+    Returns None on ANY failure (timeout, HTTP error) rather than raising. Probed: large
+    bulk-feed pulses (hundreds+ of indicators) can be slow or hang outright — a `None`
+    here means "skip this pulse", never a hard failure of the whole investigation.
+    """
+    req = urllib.request.Request(f"{_PULSE_DETAIL_BASE}/{pulse_id}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def extract_pulse_pivot_candidates(
+    general_raw: dict[str, Any],
+    origin_indicator: str,
+    *,
+    fetch_timeout: int = 10,
+    max_candidates_per_pulse: int = 20,
+) -> list[dict[str, Any]]:
+    """L4 T10 — same_otx_pulse pivot candidates: for each pulse this indicator belongs to
+    (from the already-fetched general response), fetch the pulse's full indicator list and
+    surface the OTHER indicators in it as candidates.
+
+    Deterministic extraction only — selectivity filtering (max_entities_per_attribute) is
+    T11's job, not this function's. `group_size` reports the TRUE count of other
+    indicators in the pulse even when the materialized list is capped at
+    `max_candidates_per_pulse`, so T11's exclusion decision uses the real number.
+    """
+    candidates: list[dict[str, Any]] = []
+    pulses = (general_raw.get("pulse_info") or {}).get("pulses", []) or []
+    for pulse in pulses:
+        pulse_id = pulse.get("id")
+        if not pulse_id:
+            continue
+        detail = fetch_pulse_indicators(pulse_id, timeout=fetch_timeout)
+        if detail is None:
+            continue  # timeout/error — skip this pulse, don't fail the investigation
+        others = [
+            item for item in (detail.get("indicators") or [])
+            if item.get("indicator") and item["indicator"] != origin_indicator
+        ]
+        group_size = len(others)
+        for item in others[:max_candidates_per_pulse]:
+            candidates.append({
+                "relation": "same_otx_pulse",
+                "candidate_value": item["indicator"],
+                "candidate_type": _normalize_otx_type(item.get("type", "unknown")),
+                "source": "otx",
+                "group_size": group_size,
+                "context": {"pulse_id": pulse_id, "pulse_name": pulse.get("name")},
+            })
+    return candidates

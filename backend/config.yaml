@@ -17,6 +17,37 @@ reasoning:
 logging:
   log_llm_metadata: true
 
+early_stop:
+  # L4 T1 — sufficiency gate (Orchestrator stop condition, NOT scoring). min_score is a
+  # per-source source_score floor; it is coupled to the adapter verdict-banding thresholds
+  # (D-f/g/h, ~0.5 in each adapter) and must be co-calibrated with them at L3.5 — not a
+  # restatement of scoring.thresholds (those band the aggregate risk_score, different axis).
+  min_agreeing: 2
+  min_score: 0.5
+
+planner:
+  # L4 T3 — null/unbounded in v0: Orchestrator takes every next_action, ignores priority_hint.
+  # Activating a finite K is gated on the L3.5 dev-set check (see L4_任务拆解.md T3 末
+  # "priority_hint 激活条件") — don't set this without reading that gate first.
+  max_actions_per_round: null
+
+pivot:
+  # L4 T10/T11 — strategic pivot, Phase 3. Ships disabled (enabled: false), same
+  # "build but don't enable" pattern as URLHaus — candidate extraction (T10) and the
+  # filter/planning harness (T11) are fully built, just never invoked by default.
+  # allowed_relations only lists relations with a WORKING extractor (same_otx_pulse /
+  # passive_dns_recent, T10); same_certificate_fingerprint (blocked: Shodan membership)
+  # and same_registrant_email / same_24_subnet (not yet built) remain part of the D-b
+  # decision but are not addable here until they exist.
+  enabled: false
+  allowed_relations: [same_otx_pulse, passive_dns_recent]
+  max_entities_per_attribute: 10  # selectivity gate: drop candidates shared by > N entities
+  max_breadth: 3                 # per-round cap on surviving candidates to plan for
+  max_total: 5                   # hard cap on total pivot objects for the whole investigation
+  max_depth: 1                   # documented for D-b completeness; not yet enforced (no
+                                  # recursive extraction loop exists to bound — see T11 docstring
+  exclude_shared_infra: true
+
 scoring:
   # SEED PROPORTIONS. The scorer renormalizes the ACTIVE weights to sum to 1.0 at load (D3),
   # so deactivating infra (decision B) does not cap risk_score at 0.70. Effective L3 weights:
@@ -24,10 +55,17 @@ scoring:
   # (value forced 0). conflict_penalty is SUBTRACTIVE and lives OUTSIDE `weights`.
   weights: {malicious_signal: 0.55, recency: 0.15, infrastructure_context: 0.20}
   conflict_penalty: 0.10                                   # subtractive penalty, applied separately (D3)
+  # L4 (2026-07-02): local-pivot adverse evidence (e.g. a domain's shared hosting IP) counts
+  # toward the PRIMARY verdict at this weight only ("降权"). Paired with the has_primary_adverse
+  # gate so pivot evidence alone cannot convict the primary ("封顶"). L3.5-calibratable.
+  pivot_adverse_discount: 0.5
   thresholds: {malicious: 0.70, suspicious: 0.40}         # verdict thresholds over risk_score (D5)
   risk_level: {medium: 0.40, high: 0.70, critical: 0.90}  # presentation bands over risk_score (D5)
   confidence: {k: 0.7, floor: 0.2}
-  benign: {min_coverage: 1.0, min_vc_sources: 2}          # D5 benign-by-coverage gate
+  # D5 benign gate. L4 (2026-07-02): count-based only — >=min_vc_sources successful VC
+  # sources + no adverse (via has_benign_support). Dropped the old source_coverage>=1.0
+  # term (unreliable metric, see 待定决策清单). L3.5-calibratable.
+  benign: {min_vc_sources: 2}
   source_class:                                           # D3a classification
     verdict_capable: [abuseipdb, virustotal, otx, urlhaus]
     context:         [dns, whois, shodan]                 # shodan = exposure/context by default

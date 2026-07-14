@@ -13,6 +13,7 @@ import urllib.request
 from typing import Any
 
 from app.models import Evidence, Source
+from app.osint.errors import classify_error
 
 # AbuseIPDB numeric category codes → human-readable names (subset used by the scorer).
 _CATEGORY_MAP: dict[int, str] = {
@@ -131,6 +132,7 @@ class AbuseIPDBFetcher:
                 investigation_id=investigation_id,
                 source=Source.abuseipdb,
                 error=str(exc),
+                error_kind=classify_error(exc),
             )
 
     def _call(self, indicator: str) -> dict[str, Any]:

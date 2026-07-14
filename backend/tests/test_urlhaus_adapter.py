@@ -13,7 +13,12 @@ import pytest
 
 from app.core.config import _load_scoring
 from app.models import Source, SourceSignalVerdict
-from app.osint.urlhaus import urlhaus_context, urlhaus_to_signal
+from app.osint.urlhaus import (
+    urlhaus_context,
+    urlhaus_to_signal,
+    urlhaus_url_context,
+    urlhaus_url_to_signal,
+)
 from app.osint.registry import SourceRegistry
 from app.reasoning.scorer import compute_risk_score
 
@@ -63,13 +68,55 @@ def test_urlhaus_context_carries_rich_fields() -> None:
     assert "malware_download" in ctx["threats"]
 
 
-def test_urlhaus_ships_disabled() -> None:
-    # Built but gated off — flip sources.yaml when wanted.
+# ---------------------------------------------------------------------------
+# /url/ endpoint (url indicator) — single-record banding
+# ---------------------------------------------------------------------------
+
+def test_urlhaus_url_online_is_malicious() -> None:
+    sig = urlhaus_url_to_signal({
+        "query_status": "ok", "url_status": "online", "threat": "malware_download",
+        "tags": ["Mozi", "elf"], "date_added": "2026-06-24 10:00:00 UTC",
+    })
+    assert sig["source_score"] == 1.0
+    assert sig["source_verdict"] == "malicious"
+    assert sig["signal_time"] is not None
+    assert "malware_download" in sig["categories"]
+
+
+def test_urlhaus_url_offline_is_suspicious() -> None:
+    sig = urlhaus_url_to_signal({
+        "query_status": "ok", "url_status": "offline", "threat": "malware_download",
+        "tags": [], "date_added": "2026-06-24 10:00:00 UTC",
+    })
+    assert sig["source_score"] == pytest.approx(0.6)
+    assert sig["source_verdict"] == "suspicious"
+
+
+def test_urlhaus_url_no_results_is_unknown() -> None:
+    sig = urlhaus_url_to_signal({"query_status": "no_results"})
+    assert sig["source_score"] == 0.0
+    assert sig["source_verdict"] == "unknown"
+    assert sig["signal_time"] is None
+
+
+def test_urlhaus_url_context_carries_rich_fields() -> None:
+    ctx = urlhaus_url_context({
+        "query_status": "ok", "url_status": "online", "threat": "malware_download",
+        "tags": ["Mozi"], "urlhaus_reference": "https://urlhaus.abuse.ch/url/1/",
+    })
+    assert ctx["url_status"] == "online"
+    assert ctx["threat"] == "malware_download"
+    assert ctx["urlhaus_reference"]
+
+
+def test_urlhaus_enabled_with_url_support() -> None:
+    # URLHaus ships enabled and now supports the `url` indicator type (Plan B / C-18).
     reg = SourceRegistry()
     cfg = reg.config_for(Source.urlhaus)
-    assert cfg.enabled is False
+    assert cfg.enabled is True
     assert cfg.requires_key is True
     assert cfg.api_key_env == "URLHAUS_API_KEY"
+    assert "url" in cfg.supported_types
 
 
 def test_scorer_runs_on_real_urlhaus_signal() -> None:

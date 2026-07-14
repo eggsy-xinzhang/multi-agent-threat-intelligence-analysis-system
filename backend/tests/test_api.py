@@ -80,7 +80,9 @@ def test_post_investigation_returns_201(client: TestClient) -> None:
     assert resp.status_code == 201
     data = resp.json()
     assert data["indicator"] == "example.com"
-    assert data["status"] == "completed"
+    # L4 T8: dns/whois are context-only sources -> verdict="unknown" -> status is
+    # correctly "uncertain" (no decisive verdict reached), not "completed".
+    assert data["status"] == "uncertain"
     # system runner: dns+whois for domain + dns+whois for pivot IP = 4 evidence
     assert len(data["evidence"]) == 4
     sources = {ev["source"] for ev in data["evidence"]}
@@ -116,7 +118,8 @@ def test_get_investigation_by_id(client: TestClient) -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["id"] == inv_id
-    assert data["status"] == "completed"
+    # L4 T8: dns/whois context-only -> verdict="unknown" -> "uncertain", not "completed".
+    assert data["status"] == "uncertain"
     assert len(data["evidence"]) == 4
 
 

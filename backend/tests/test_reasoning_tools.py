@@ -9,13 +9,15 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.core.config import _load_scoring
+from app.core.config import EarlyStopConfig, _load_scoring
 from app.models import Claim, FactorScore, RiskLevel, Verdict
 from app.reasoning.confidence import compute_confidence
 from app.reasoning.correlation import compute_agreement
+from app.reasoning.evidence_claims import build_source_claims
 from app.reasoning.grounding import check_claims, claim_floor, merge
 from app.reasoning.report import assemble_report
 from app.reasoning.scorer import compute_risk_score
+from app.reasoning.sufficiency import early_stop_sufficient
 from app.reasoning.verdict import decide_risk_level, decide_verdict
 
 # ---------------------------------------------------------------------------
@@ -23,6 +25,7 @@ from app.reasoning.verdict import decide_risk_level, decide_verdict
 # ---------------------------------------------------------------------------
 
 _CFG = _load_scoring({})  # runnable defaults: malicious_signal=0.55, recency=0.15, infra=0.20
+_ES_CFG = EarlyStopConfig(min_agreeing=2, min_score=0.5)  # v0 defaults (L4 T1)
 
 
 def _vc_summary(
@@ -32,6 +35,7 @@ def _vc_summary(
     source_verdict: str = "malicious",
     signal_time: str | None = None,
     error: str | None = None,
+    entity_role: str = "primary",
 ) -> dict:
     return {
         "evidence_id": ev_id,
@@ -42,7 +46,7 @@ def _vc_summary(
         "categories": [],
         "entity_type": "ip",
         "entity_value": "1.2.3.4",
-        "entity_role": "primary",
+        "entity_role": entity_role,
         "normalized": {},
         "derived_from": None,
         "error": error,
@@ -294,6 +298,34 @@ def test_verdict_benign_support_with_adverse_should_not_reach_decide_verdict():
     assert v == Verdict.malicious
 
 
+# --- L4 T12b: local-pivot adverse down-weight ("降权") + primary-adverse gate ("封顶") ---
+
+
+def test_scorer_local_pivot_adverse_is_downweighted():
+    # Same OTX signal, once as primary, once as a local pivot (derived_from set): the pivot
+    # contribution to malicious_signal is scaled by pivot_adverse_discount (default 0.5).
+    primary = [_vc_summary("e1", source="otx", source_score=1.0, source_verdict="malicious")]
+    pivot_s = _vc_summary("e1", source="otx", source_score=1.0, source_verdict="malicious")
+    pivot_s["derived_from"] = "example.com"   # local pivot (pivot_scope absent → not strategic)
+    mal_primary = next(f for f in compute_risk_score(primary, 1.0, _CFG)[1] if f.name == "malicious_signal")
+    mal_pivot = next(f for f in compute_risk_score([pivot_s], 1.0, _CFG)[1] if f.name == "malicious_signal")
+    assert mal_primary.value == pytest.approx(0.6)              # 1.0 * reliability(otx)=0.6
+    assert mal_pivot.value == pytest.approx(0.6 * _CFG.pivot_adverse_discount)  # ×0.5
+
+
+def test_verdict_pivot_only_adverse_capped_to_unknown():
+    # High risk_score but no primary adverse → adverse verdict is capped ("不能单独定罪").
+    v, rl = decide_verdict(0.95, 0.9, False, _CFG, has_primary_adverse=False)
+    assert v == Verdict.unknown
+    assert rl == RiskLevel.critical   # risk_level still reflects the (high) score, independent of verdict
+
+
+def test_verdict_primary_adverse_still_convicts():
+    # With primary adverse present, the ladder is unchanged.
+    assert decide_verdict(0.95, 0.9, False, _CFG, has_primary_adverse=True)[0] == Verdict.malicious
+    assert decide_verdict(0.55, 0.9, False, _CFG, has_primary_adverse=True)[0] == Verdict.suspicious
+
+
 # ---------------------------------------------------------------------------
 # grounding.check_claims
 # ---------------------------------------------------------------------------
@@ -346,6 +378,42 @@ def test_claim_floor_refs_are_valid_by_construction():
     summaries = [_vc_summary("ev-42")]
     floor = claim_floor(summaries)
     assert floor[0].evidence_refs == ["ev-42"]
+
+
+def test_source_claims_summarize_virustotal_as_readable_evidence():
+    summaries = [
+        {
+            **_vc_summary("ev-vt", source="virustotal", source_verdict="malicious"),
+            "categories": ["C2 server", "malware dropper", "trojan downloader"],
+            "normalized": {
+                "malicious_engines": 62,
+                "total_engines": 93,
+                "signal": {"source_verdict": "malicious", "source_score": 62 / 93},
+            },
+        }
+    ]
+
+    claims = build_source_claims(summaries)
+
+    assert len(claims) == 1
+    assert claims[0].evidence_refs == ["ev-vt"]
+    assert "93 个检测引擎中 62 个标记" in claims[0].text
+    assert "C2 server" in claims[0].text
+    assert "virustotal queried" not in claims[0].text
+
+
+def test_source_claims_keep_one_claim_per_successful_source_and_skip_errors():
+    summaries = [
+        {**_ctx_summary("ev-dns"), "normalized": {"ptr": None, "a_records": []}},
+        {**_ctx_summary("ev-whois", source="whois"), "normalized": {"org": "Example ISP", "asn": "AS64500", "country": "US"}},
+        _ctx_summary("ev-error", source="dns", error="timeout"),
+    ]
+
+    claims = build_source_claims(summaries)
+
+    assert [c.evidence_refs for c in claims] == [["ev-dns"], ["ev-whois"]]
+    assert "DNS" in claims[0].text
+    assert "WHOIS" in claims[1].text
 
 
 # ---------------------------------------------------------------------------
@@ -412,3 +480,198 @@ def test_assemble_report_empty_factors_and_claims():
     )
     assert r.evidence_refs == []
     assert r.verdict == Verdict.unknown
+
+
+# ---------------------------------------------------------------------------
+# T1 — early_stop_sufficient() (L4 decision map / 任务拆解 T1)
+# ---------------------------------------------------------------------------
+
+def test_early_stop_two_distinct_vc_sources_malicious_sufficient():
+    summaries = [
+        _vc_summary("e1", source="abuseipdb", source_score=0.8, source_verdict="malicious"),
+        _vc_summary("e2", source="virustotal", source_score=0.6, source_verdict="suspicious"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is True
+
+
+def test_early_stop_single_source_insufficient():
+    summaries = [
+        _vc_summary("e1", source="abuseipdb", source_score=0.9, source_verdict="malicious"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
+
+
+def test_early_stop_below_min_score_does_not_count():
+    summaries = [
+        _vc_summary("e1", source="abuseipdb", source_score=0.3, source_verdict="malicious"),
+        _vc_summary("e2", source="virustotal", source_score=0.4, source_verdict="suspicious"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
+
+
+def test_early_stop_benign_conflict_blocks_even_with_two_adverse():
+    summaries = [
+        _vc_summary("e1", source="abuseipdb", source_score=0.8, source_verdict="malicious"),
+        _vc_summary("e2", source="virustotal", source_score=0.6, source_verdict="suspicious"),
+        _vc_summary("e3", source="otx", source_score=0.9, source_verdict="benign"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
+
+
+def test_early_stop_same_source_twice_does_not_count_as_two():
+    summaries = [
+        _vc_summary("e1", source="abuseipdb", source_score=0.8, source_verdict="malicious"),
+        _vc_summary("e2", source="abuseipdb", source_score=0.9, source_verdict="malicious"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
+
+
+def test_early_stop_primary_plus_pivot_counts_cross_role():
+    # T1 decision: counts ACROSS entity_role — local pivot evidence counts toward agreement.
+    summaries = [
+        _vc_summary("e1", source="virustotal", source_score=0.7, source_verdict="malicious",
+                     entity_role="primary"),
+        _vc_summary("e2", source="abuseipdb", source_score=0.8, source_verdict="malicious",
+                     entity_role="pivot"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is True
+
+
+def test_early_stop_errored_source_excluded():
+    summaries = [
+        _vc_summary("e1", source="abuseipdb", source_score=0.8, source_verdict="malicious"),
+        _vc_summary("e2", source="virustotal", source_score=0.9, source_verdict="malicious",
+                     error="timeout"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
+
+
+def test_early_stop_context_source_never_counts():
+    summaries = [
+        _ctx_summary("e1", source="dns"),
+        _ctx_summary("e2", source="whois"),
+    ]
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
+
+
+def test_early_stop_empty_summaries_insufficient():
+    assert early_stop_sufficient([], _CFG, _ES_CFG) is False
+
+
+# ---------------------------------------------------------------------------
+# T12 — pivot_scope="strategic" exclusion from scorer + sufficiency
+# ---------------------------------------------------------------------------
+
+
+def _strategic_vc_summary(ev_id: str, **kwargs) -> dict:
+    """_vc_summary with pivot_scope="strategic" set."""
+    s = _vc_summary(ev_id, **kwargs)
+    s["pivot_scope"] = "strategic"
+    return s
+
+
+def test_counts_toward_vc_excludes_strategic_pivot():
+    from app.reasoning.eligibility import counts_toward_vc
+    vc = frozenset({"abuseipdb"})
+    normal = _vc_summary("e1")
+    strategic = _strategic_vc_summary("e2")
+    assert counts_toward_vc(normal, vc) is True
+    assert counts_toward_vc(strategic, vc) is False
+
+
+def test_counts_toward_vc_includes_local_pivot_entity_role():
+    # entity_role="pivot" is local pivot — must still count (doc: "local pivot 仍计入")
+    from app.reasoning.eligibility import counts_toward_vc
+    vc = frozenset({"abuseipdb"})
+    local_pivot = _vc_summary("e1", entity_role="pivot")
+    assert local_pivot.get("pivot_scope") is None  # no strategic marker
+    assert counts_toward_vc(local_pivot, vc) is True
+
+
+def test_scorer_excludes_strategic_pivot_evidence():
+    # A strategic pivot summary must contribute 0 to risk_score even if it has a high
+    # source_score — the primary indicator's score must be unaffected.
+    primary = _vc_summary("e1", source_score=0.9, source_verdict="malicious")
+    strategic = _strategic_vc_summary("e2", source_score=0.9, source_verdict="malicious",
+                                       source="virustotal")
+    score_primary_only, _ = compute_risk_score([primary], 1.0, _CFG)
+    score_with_strategic, _ = compute_risk_score([primary, strategic], 1.0, _CFG)
+    assert score_primary_only == pytest.approx(score_with_strategic, abs=1e-6)
+
+
+def test_scorer_strategic_evidence_not_in_evidence_refs():
+    primary = _vc_summary("e1", source_score=0.9, source_verdict="malicious")
+    strategic = _strategic_vc_summary("e2", source_score=0.9, source_verdict="malicious",
+                                       source="virustotal")
+    _, factors = compute_risk_score([primary, strategic], 1.0, _CFG)
+    all_refs = [r for f in factors for r in f.evidence_refs]
+    assert "e1" in all_refs
+    assert "e2" not in all_refs  # strategic pivot evidence must not appear in any factor
+
+
+def test_sufficiency_excludes_strategic_pivot_from_agreeing_count():
+    # Two sources agree but one is strategic pivot — only 1 genuine source agrees,
+    # must NOT trigger early stop (min_agreeing=2).
+    primary = _vc_summary("e1", source_verdict="malicious")
+    strategic = _strategic_vc_summary("e2", source="virustotal", source_verdict="malicious")
+    assert not early_stop_sufficient([primary, strategic], _CFG, _ES_CFG)
+
+
+def test_sufficiency_two_primary_sources_still_triggers():
+    # Baseline: two primary-indicator vc sources agreeing DOES trigger early stop.
+    s1 = _vc_summary("e1", source="abuseipdb", source_score=0.8, source_verdict="malicious")
+    s2 = _vc_summary("e2", source="virustotal", source_score=0.7, source_verdict="malicious")
+    assert early_stop_sufficient([s1, s2], _CFG, _ES_CFG)
+
+
+def test_local_pivot_evidence_counts_in_sufficiency():
+    # entity_role="pivot" (local pivot) must count — the T1/T12 doc says only
+    # strategic pivot is excluded; local pivot continues to count on both sides.
+    s1 = _vc_summary("e1", source="abuseipdb", source_score=0.8, source_verdict="malicious")
+    s2 = _vc_summary("e2", source="virustotal", source_score=0.7, source_verdict="malicious",
+                     entity_role="pivot")
+    assert early_stop_sufficient([s1, s2], _CFG, _ES_CFG)
+
+
+# ---------------------------------------------------------------------------
+# T12 P2-2 — build_source_claims excludes strategic pivot evidence
+# ---------------------------------------------------------------------------
+
+def _claim_summary(ev_id: str, source: str = "abuseipdb",
+                   pivot_scope: str | None = None) -> dict:
+    """Minimal successful summary for build_source_claims."""
+    return {
+        "evidence_id": ev_id,
+        "source": source,
+        "source_verdict": "malicious",
+        "source_score": 0.8,
+        "pivot_scope": pivot_scope,
+        "error": None,
+        "normalized": {},
+    }
+
+
+def test_build_source_claims_excludes_strategic_pivot():
+    # Strategic-pivot evidence must NOT appear in primary report claims.
+    primary = _claim_summary("e1", source="abuseipdb", pivot_scope=None)
+    strategic = _claim_summary("e2", source="virustotal", pivot_scope="strategic")
+    claims = build_source_claims([primary, strategic])
+    ev_ids = [c.evidence_refs[0] for c in claims]
+    assert "e1" in ev_ids
+    assert "e2" not in ev_ids, "Strategic pivot evidence must not appear in source claims"
+
+
+def test_build_source_claims_includes_local_pivot():
+    # Local pivot (pivot_scope=None, entity_role="pivot") still contributes a claim.
+    local = _claim_summary("e1", source="abuseipdb", pivot_scope=None)
+    local["entity_role"] = "pivot"
+    claims = build_source_claims([local])
+    assert len(claims) == 1
+    assert claims[0].evidence_refs == ["e1"]
+
+
+def test_build_source_claims_all_strategic_returns_empty():
+    # If every summary is strategic, the claim list is empty.
+    s1 = _claim_summary("e1", source="virustotal", pivot_scope="strategic")
+    s2 = _claim_summary("e2", source="abuseipdb", pivot_scope="strategic")
+    assert build_source_claims([s1, s2]) == []

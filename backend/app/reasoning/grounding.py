@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.models import Claim
+from app.reasoning.evidence_claims import build_source_claims
 
 
 def check_claims(claims: list[Claim], valid_ids: set[str]) -> list[Claim]:
@@ -19,21 +20,7 @@ def claim_floor(summaries: list[dict[str, Any]]) -> list[Claim]:
     Because each claim is built directly from real evidence rows, the refs are
     valid by construction — no external check needed.
     """
-    claims: list[Claim] = []
-    for s in summaries:
-        if s.get("error"):
-            continue
-        ev_id = s.get("evidence_id", "")
-        source = s.get("source", "")
-        entity = s.get("entity_value", "")
-        verdict = s.get("source_verdict", "unknown")
-        claims.append(
-            Claim(
-                text=f"{source} queried {entity!r}: verdict={verdict}",
-                evidence_refs=[ev_id],
-            )
-        )
-    return claims
+    return build_source_claims(summaries)
 
 
 def merge(floor: list[Claim], kept: list[Claim]) -> list[Claim]:

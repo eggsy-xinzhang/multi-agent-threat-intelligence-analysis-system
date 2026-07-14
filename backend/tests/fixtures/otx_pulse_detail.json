@@ -1,0 +1,72 @@
+{
+  "id": "6a3c87415536b53bd4b50f97",
+  "name": "URLHaus data - 24-06-2026 (Part 1)",
+  "indicators": [
+    {
+      "id": 4430288425,
+      "indicator": "http://115.57.215.144:53831/bin.sh",
+      "type": "URL",
+      "created": "2026-06-25T01:41:22",
+      "content": "",
+      "title": "",
+      "description": "",
+      "expiration": null,
+      "is_active": 1
+    },
+    {
+      "id": 4430288426,
+      "indicator": "115.57.215.144",
+      "type": "IPv4",
+      "created": "2026-06-25T01:41:22",
+      "content": "",
+      "title": "",
+      "description": "",
+      "expiration": "2026-07-25T01:00:00",
+      "is_active": 1
+    },
+    {
+      "id": 4430288427,
+      "indicator": "http://221.15.14.72:40035/i",
+      "type": "URL",
+      "created": "2026-06-25T01:41:22",
+      "content": "",
+      "title": "",
+      "description": "",
+      "expiration": null,
+      "is_active": 1
+    },
+    {
+      "id": 4430288428,
+      "indicator": "221.15.14.72",
+      "type": "IPv4",
+      "created": "2026-06-25T01:41:22",
+      "content": "",
+      "title": "",
+      "description": "",
+      "expiration": "2026-07-25T01:00:00",
+      "is_active": 1
+    },
+    {
+      "id": 4430288429,
+      "indicator": "http://125.43.80.225:49743/i",
+      "type": "URL",
+      "created": "2026-06-25T01:41:22",
+      "content": "",
+      "title": "",
+      "description": "",
+      "expiration": null,
+      "is_active": 1
+    },
+    {
+      "id": 4430288430,
+      "indicator": "125.43.80.225",
+      "type": "IPv4",
+      "created": "2026-06-25T01:41:22",
+      "content": "",
+      "title": "",
+      "description": "",
+      "expiration": "2026-07-25T01:00:00",
+      "is_active": 1
+    }
+  ]
+}

@@ -75,9 +75,10 @@ class InvestigationStatus(str, Enum):
 
 
 class StopReason(str, Enum):
-    sufficient        = "sufficient"         # Reasoning judged evidence enough
-    no_further_leads  = "no_further_leads"   # not sufficient, no strategic lead to pursue (L2a terminal)
-    max_iterations    = "max_iterations"     # safety guard
+    llm_stop          = "llm_stop"           # L4 Plan A: the LLM (Reasoning) judged the investigation done
+    sufficient        = "sufficient"         # Reasoning judged evidence enough (pre-Plan-A deterministic gate; retired from routing)
+    no_further_leads  = "no_further_leads"   # LLM wanted to continue but named no source to query and nothing pending
+    max_iterations    = "max_iterations"     # hard safety cap — the ONE non-LLM stop condition (Plan A)
     no_new_evidence   = "no_new_evidence"    # RESERVED for L4
     source_exhausted  = "source_exhausted"   # RESERVED for L4
     error             = "error"              # RESERVED for L4 (unrecoverable failure)
@@ -104,6 +105,13 @@ class Evidence(BaseModel):
     normalized: dict[str, Any] = Field(default_factory=dict)
     verdict: Verdict = Verdict.unknown
     error: str | None = None
+    # L4 T4b — structured classification of `error`, for D-e's three-layer retry scheme
+    # (T4c). One of "timeout"|"rate_limit"|"invalid_api_key"|"bad_request"|
+    # "transient_network"|"unknown"; always None when error is None. Not persisted beyond
+    # this in-memory Evidence/summary — D-e's retry counters live in SupervisorState, and
+    # the report is assembled in a single in-memory pass (no post-hoc DB consumer yet
+    # needs this in a queryable column — see L4_任务拆解.md T4b).
+    error_kind: str | None = None
     # Pivot trace: the original indicator this evidence was derived from
     # (e.g. domain -> resolved IP). None for evidence on the primary indicator.
     derived_from: str | None = None
@@ -168,6 +176,11 @@ class ReportContent(BaseModel):
     gaps: list[str] = Field(default_factory=list)                  # Reasoning (rule or llm)
     recommended_actions: list[str] = Field(default_factory=list)   # L3: direct alias of recommended_next
     rationale: str = ""                    # narrative — rule string or validated LLM text
+    # L4 uncertain-status fields (D-a) — populated only when status=uncertain; deterministic, not LLM.
+    uncertainty_reason: str | None = None                          # no_evidence_gathered / conflicting_evidence / inconclusive
+    successful_sources: list[str] = Field(default_factory=list)    # evidence with error is None
+    failed_sources: list[str] = Field(default_factory=list)        # evidence with error is not None (called but broke)
+    missing_capabilities: list[str] = Field(default_factory=list)  # planned but never called (disabled/no-key/offline)
 
 
 class InvestigationResult(BaseModel):

@@ -1,0 +1,332 @@
+[
+  {
+    "id": "dev-001",
+    "indicator": "googleadservices.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Tranco top-1m, collected 2026-07-01"
+  },
+  {
+    "id": "dev-002",
+    "indicator": "snapchat.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Tranco top-1m, collected 2026-07-01"
+  },
+  {
+    "id": "dev-003",
+    "indicator": "vedcdnlb.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Tranco top-1m, collected 2026-07-01"
+  },
+  {
+    "id": "dev-004",
+    "indicator": "app-measurement.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Tranco top-1m, collected 2026-07-01"
+  },
+  {
+    "id": "dev-005",
+    "indicator": "qq.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Tranco top-1m, collected 2026-07-01"
+  },
+  {
+    "id": "dev-006",
+    "indicator": "baidu.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Tranco top-1m, collected 2026-07-01"
+  },
+  {
+    "id": "dev-007",
+    "indicator": "github.io",
+    "type": "domain",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois"],
+    "notes": "Tranco top-1m, collected 2026-07-01"
+  },
+  {
+    "id": "dev-008",
+    "indicator": "15.190.244.10",
+    "type": "ip",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "AWS-owned range, collected 2026-07-01"
+  },
+  {
+    "id": "dev-009",
+    "indicator": "15.230.221.12",
+    "type": "ip",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "AWS-owned range, collected 2026-07-01"
+  },
+  {
+    "id": "dev-010",
+    "indicator": "35.180.0.8",
+    "type": "ip",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "AWS-owned range, collected 2026-07-01"
+  },
+  {
+    "id": "dev-011",
+    "indicator": "150.222.81.12",
+    "type": "ip",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "AWS-owned range, collected 2026-07-01"
+  },
+  {
+    "id": "dev-012",
+    "indicator": "208.67.222.222",
+    "type": "ip",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "OpenDNS public resolver, collected 2026-07-01"
+  },
+  {
+    "id": "dev-013",
+    "indicator": "114.114.114.114",
+    "type": "ip",
+    "split": "dev",
+    "label": "benign",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois"],
+    "notes": "114DNS public resolver (China), collected 2026-07-01"
+  },
+  {
+    "id": "dev-014",
+    "indicator": "thebrighttable.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois", "urlhaus"],
+    "notes": "URLhaus ID 3878538, PureLogsStealer via /bbl2/Client.exe, added 2026-06-30 11:10 UTC. Domain-level blocked by Spamhaus DBL/Quad9/AdGuard/Cloudflare/ProtonDNS/OpenBLD (not just the URL path)."
+  },
+  {
+    "id": "dev-015",
+    "indicator": "171.114.231.42",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "urlhaus", "abuseipdb"],
+    "notes": "Host of URLhaus URL http://171.114.231.42:44119/bin.sh, Mirai/Mozi ELF malware download, online, added 2026-07-01 11:54 UTC."
+  },
+  {
+    "id": "dev-016",
+    "indicator": "85.204.125.67",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "urlhaus", "abuseipdb"],
+    "notes": "Host of URLhaus URL http://85.204.125.67:8080/m-i.p-s.SativaC2, Gafgyt/Wraith botnet malware, online, added 2026-07-01 08:43 UTC."
+  },
+  {
+    "id": "dev-017",
+    "indicator": "110.37.53.25",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "urlhaus", "abuseipdb"],
+    "notes": "Host of URLhaus URL http://110.37.53.25:58088/i, Mozi ELF malware, online, added 2026-07-01 08:52 UTC."
+  },
+  {
+    "id": "dev-018",
+    "indicator": "83.135.56.114",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: 638 reports, confidence 100%, SSH brute-force. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-019",
+    "indicator": "47.252.127.96",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: 136 reports, confidence 100%, Alibaba Cloud, SSH brute-force. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-020",
+    "indicator": "49.247.37.22",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: 33,238 reports, confidence 100%, SMILESERV (Korea), SSH brute-force. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-021",
+    "indicator": "157.245.249.234",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: 36 reports, confidence 100%, DigitalOcean, web app attack / .git config scanning. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-032",
+    "indicator": "185.242.3.8",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "urlhaus", "abuseipdb"],
+    "notes": "Host of URLhaus URL http://185.242.3.8/sh (ID 3878144), malware download, online, added 2026-06-29 20:33 UTC. Reporter BlinkzSec."
+  },
+  {
+    "id": "dev-033",
+    "indicator": "42.234.221.65",
+    "type": "ip",
+    "split": "dev",
+    "label": "malicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "urlhaus", "abuseipdb"],
+    "notes": "Host of URLhaus URL http://42.234.221.65:45775/bin.sh (ID 3878380), Mirai/Mozi ELF malware, online, added 2026-06-30 05:13 UTC. Reporter geenensp."
+  },
+  {
+    "id": "dev-022",
+    "indicator": "scanbot.me",
+    "type": "domain",
+    "split": "dev",
+    "label": "suspicious",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois", "urlhaus"],
+    "notes": "URLhaus ID 3878282, URL now Offline, but domain-level Spamhaus DBL flags 'Abused domain (botnet C&C)'; also blocked by Quad9/AdGuard/Cloudflare/ProtonDNS/OpenBLD. Added 2026-06-30."
+  },
+  {
+    "id": "dev-023",
+    "indicator": "huz6wkqi.mokatebatedari.xyz",
+    "type": "domain",
+    "split": "dev",
+    "label": "suspicious",
+    "pivot_required": true,
+    "expected_sources": ["dns", "whois", "urlhaus"],
+    "notes": "URLhaus ID 3877592, URL now Offline, mixed blocklist signal (AdGuard/OpenBLD blocked, others not blocked/unknown), ClearFake tag. Added 2026-06-28."
+  },
+  {
+    "id": "dev-024",
+    "indicator": "120.26.202.71",
+    "type": "ip",
+    "split": "dev",
+    "label": "suspicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: only 1 report, confidence 3% -- single weak-signal source, Aliyun. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-025",
+    "indicator": "8.235.12.56",
+    "type": "ip",
+    "split": "dev",
+    "label": "suspicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: 4 reports, confidence 30%, Google Cloud IP (googleusercontent.com), WordPress brute-force scanning noise. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-026",
+    "indicator": "187.19.159.35",
+    "type": "ip",
+    "split": "dev",
+    "label": "suspicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: 5 reports, confidence 4%, mix of old reports (2025-07, 2025-11) plus one recent -- stale/low-confidence historical signal. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-027",
+    "indicator": "52.224.241.44",
+    "type": "ip",
+    "split": "dev",
+    "label": "suspicious",
+    "pivot_required": false,
+    "expected_sources": ["dns", "whois", "abuseipdb"],
+    "notes": "AbuseIPDB: 4,485 reports, confidence 100%, but hostname stretchoid.com (known internet-wide scanning research org, not confirmed malware/C2); reports are almost entirely 'Port Scan' category. Reclassified suspicious rather than malicious -- single-source noisy scanner signal. Snapshot as of 2026-07-01."
+  },
+  {
+    "id": "dev-028",
+    "indicator": "xqv-test-20260701-a9f2k3.com",
+    "type": "domain",
+    "split": "dev",
+    "label": "unknown",
+    "pivot_required": false,
+    "expected_sources": [],
+    "notes": "Fabricated placeholder domain, expected to have no OSINT hits; tests no-data / uncertain-verdict path."
+  },
+  {
+    "id": "dev-029",
+    "indicator": "iocagent-cold-domain-9z7xq.org",
+    "type": "domain",
+    "split": "dev",
+    "label": "unknown",
+    "pivot_required": false,
+    "expected_sources": [],
+    "notes": "Fabricated placeholder domain, expected to have no OSINT hits; tests no-data / uncertain-verdict path."
+  },
+  {
+    "id": "dev-030",
+    "indicator": "198.51.100.10",
+    "type": "ip",
+    "split": "dev",
+    "label": "unknown",
+    "pivot_required": false,
+    "expected_sources": [],
+    "notes": "RFC 5737 TEST-NET-3 documentation range; non-routable, guaranteed no real-world OSINT data."
+  },
+  {
+    "id": "dev-031",
+    "indicator": "203.0.113.10",
+    "type": "ip",
+    "split": "dev",
+    "label": "unknown",
+    "pivot_required": false,
+    "expected_sources": [],
+    "notes": "RFC 5737 TEST-NET-3 documentation range; non-routable, guaranteed no real-world OSINT data."
+  }
+]

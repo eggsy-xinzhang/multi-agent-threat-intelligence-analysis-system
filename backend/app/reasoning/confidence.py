@@ -19,10 +19,14 @@ def compute_confidence(
 
     confidence = clamp( (1 - exp(-K * n_eff)) * agree, 0, 1 )
     """
+    # L4 T12: strategic-pivot evidence excluded from n_eff (same logic as scorer /
+    # sufficiency via counts_toward_vc). Confidence measures how much PRIMARY-indicator
+    # evidence the investigation has gathered; a pivoted target's sources answering a
+    # different indicator must not inflate it. Local pivot (pivot_scope=None) counts.
     n_eff = sum(
         cfg.reliability(s["source"])
         for s in summaries
-        if not s.get("error")
+        if not s.get("error") and s.get("pivot_scope") != "strategic"
     )
     raw = (1.0 - math.exp(-cfg.confidence.k * n_eff)) * agreement
     return max(0.0, min(1.0, raw))

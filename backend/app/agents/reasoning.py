@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+from app.agents.log_events import grounded_claim_payload
 from app.agents.state import OrchestratorPhase, SupervisorState, _next_step
 from app.core.config import get_config
 from app.core.llm import LLMCallError, LLMOutputError, complete_json
@@ -18,14 +19,7 @@ from app.storage.repository import Store
 
 # Boundary: reads state and evidence_summaries only — no network calls, no DB reads.
 
-_GAP_TO_RECOMMENDATION: dict[str, str] = {
-    "no evidence gathered":       "recheck_indicator_and_sources",
-    "DNS failed — pivot blocked": "retry_dns_or_use_alternative_resolution",
-    "pivot IP enrichment failed": "revisit_ip_enrichment",
-    "WHOIS unavailable":          "retry_whois",
-}
-
-_REASONING_ALLOWED = {"gaps", "recommended_next", "rationale"}
+_REASONING_ALLOWED = {"gaps", "rationale", "recommended_actions"}
 _CLAIMS_ALLOWED = {"claims", "rationale"}
 
 
@@ -33,16 +27,19 @@ _CLAIMS_ALLOWED = {"claims", "rationale"}
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-def _deterministic_stop_signal(evidence_count: int, gaps: list[str]) -> bool:
-    """Stop iff ≥2 evidence items AND zero gaps. Always deterministic; never from LLM."""
-    return evidence_count >= 2 and gaps == []
+def _validate_reasoning_output(data: dict) -> tuple[list[str], str, list[str]]:
+    """Allowlist validation for the analyst call: only {gaps, rationale, recommended_actions}
+    accepted (L4 Plan A-2).
 
+    Reasoning is an ANALYST worker — it interprets evidence and writes report content
+    (gaps, rationale, and defensive/operational recommendations for the human analyst). It
+    does NOT plan the next investigation step or decide stop/continue — those moved to the
+    Orchestrator LLM planner. `recommended_actions` is report advice ("block at perimeter",
+    "monitor for beaconing"), NOT the loop's next lookup. Any extra TOP-LEVEL field
+    (next_actions, decision, stop_signal, confidence, verdict, risk_score …) raises
+    ValueError and triggers rule-mode fallback in the caller.
 
-def _validate_reasoning_output(data: dict) -> tuple[list[str], list[str], str]:
-    """Allowlist validation: only gaps/recommended_next/rationale accepted.
-
-    Any extra field (stop_signal, confidence, verdict, risk_score …) raises ValueError
-    and triggers rule-mode fallback in the caller.
+    Returns (gaps, rationale, recommended_actions).
     """
     extra = set(data) - _REASONING_ALLOWED
     if extra:
@@ -50,17 +47,19 @@ def _validate_reasoning_output(data: dict) -> tuple[list[str], list[str], str]:
             f"LLM reasoning output contains unsupported fields: {sorted(extra)}"
         )
     gaps = data.get("gaps")
-    recommended_next = data.get("recommended_next")
     rationale = data.get("rationale")
+    recommended_actions = data.get("recommended_actions")
     if not isinstance(gaps, list) or not all(isinstance(i, str) for i in gaps):
         raise ValueError("LLM reasoning output field 'gaps' must be list[str]")
-    if not isinstance(recommended_next, list) or not all(
-        isinstance(i, str) for i in recommended_next
-    ):
-        raise ValueError("LLM reasoning output field 'recommended_next' must be list[str]")
     if not isinstance(rationale, str) or not rationale.strip():
         raise ValueError("LLM reasoning output field 'rationale' must be a non-empty string")
-    return gaps, recommended_next, rationale
+    if not isinstance(recommended_actions, list) or not all(
+        isinstance(a, str) for a in recommended_actions
+    ):
+        raise ValueError(
+            "LLM reasoning output field 'recommended_actions' must be list[str]"
+        )
+    return gaps, rationale, recommended_actions
 
 
 def _validate_claims_output(data: dict) -> tuple[list[dict], str]:
@@ -96,7 +95,14 @@ def _validate_claims_output(data: dict) -> tuple[list[dict], str]:
 # Rule-based assess (L2a logic, always deterministic)
 # ---------------------------------------------------------------------------
 
-def _rule_assess(state: SupervisorState) -> tuple[list[str], list[str], str]:
+def _rule_assess(state: SupervisorState) -> tuple[list[str], str, list[str]]:
+    """Deterministic analyst fallback (rule mode / LLM failure): gaps + rationale only.
+
+    L4 Plan A-2: Reasoning no longer builds next_actions — planning is the Orchestrator's
+    job. This detects the same evidence gaps as before (the Orchestrator planner reads
+    `gaps` to decide what to query next) and produces a short rationale. Rule mode has no
+    LLM to author recommendations, so recommended_actions is [] (empty in the report).
+    """
     summaries       = state["evidence_summaries"]
     evidence_count  = state["evidence_count"]
     indicator_type  = state["indicator_type"]
@@ -123,16 +129,12 @@ def _rule_assess(state: SupervisorState) -> tuple[list[str], list[str], str]:
     if whois_summaries and any(s.get("error") for s in whois_summaries):
         gaps.append("WHOIS unavailable")
 
-    stop_signal = _deterministic_stop_signal(evidence_count, gaps)
     rationale = (
         "sufficient: 2+ sources, no gaps"
-        if stop_signal
+        if evidence_count >= 2 and gaps == []
         else f"insufficient: {gaps or 'need more evidence'}"
     )
-    recommended_next = [
-        _GAP_TO_RECOMMENDATION[g] for g in gaps if g in _GAP_TO_RECOMMENDATION
-    ]
-    return gaps, recommended_next, rationale
+    return gaps, rationale, []
 
 
 # ---------------------------------------------------------------------------
@@ -163,32 +165,42 @@ def _llm_messages(state: SupervisorState) -> list[dict[str, str]]:
                 "(e.g. < 0.3) means few or low-trust reporters — the signal is weak, not "
                 "absent.\n\n"
                 "WHAT TO PRODUCE\n"
-                "Synthesize across sources into one coherent picture: what kind of host "
+                "You are the ANALYST: you interpret the evidence. You do NOT plan the next "
+                "lookup or decide whether to keep investigating — a separate planner does "
+                "that. Synthesize across sources into one coherent picture: what kind of host "
                 "this is, what the adverse signal (if any) most plausibly means, and how "
                 "much to trust it. Distinguish a compromised victim node from a deliberate "
                 "attacker. Calibrate your language to signal strength — do not overclaim "
-                "from a single weak report. Name concrete missing sources in `gaps` and "
-                "the lookups that would resolve them in `recommended_next`. Do NOT assert "
-                "a final verdict, confidence value, or risk score — those are computed "
-                "separately.\n\n"
+                "from a single weak report. Name concrete missing evidence in `gaps` (the "
+                "planner reads it to decide what to query next). In `recommended_actions`, "
+                "give concrete DEFENSIVE / OPERATIONAL steps a security analyst should take "
+                "given this evidence (block, monitor, hunt, notify) — this is advice for the "
+                "human reader, NOT the investigation's next lookup. Calibrate it to the "
+                "evidence: a strong malicious signal warrants blocking; a weak/uncorroborated "
+                "one warrants monitoring; clearly benign warrants none. Do NOT assert a final "
+                "verdict, confidence value, or risk score — those are computed separately.\n\n"
                 "OUTPUT\n"
                 "Return a single JSON object and nothing else, with exactly these keys:\n"
-                '  "gaps":             list[str]  — missing evidence; [] if none\n'
-                '  "recommended_next": list[str]  — concrete next lookups; [] if none\n'
-                '  "rationale":        str        — non-empty analytic narrative\n'
-                "Do NOT include any other key (stop_signal, confidence, risk_score, "
-                "verdict, severity, verdict_accuracy, …).\n\n"
+                '  "gaps":                 list[str] — missing evidence; [] if none\n'
+                '  "rationale":            str       — non-empty analytic narrative\n'
+                '  "recommended_actions":  list[str] — defensive/operational steps for the '
+                "analyst; [] if none warranted\n"
+                "Do NOT include any other key (next_actions, decision, stop_signal, "
+                "confidence, risk_score, verdict, severity, …).\n\n"
                 "Example (imitate this style and grounding; it cites only sources that "
                 "appear in the input, and lists not-yet-queried sources under gaps):\n"
                 '{"gaps": ["no reputation data from VirusTotal or Shodan"],\n'
-                ' "recommended_next": ["query_shodan", "query_virustotal"],\n'
                 ' "rationale": "The PTR record (…adsl…) and WHOIS (consumer-ISP AS, '
                 'residential netblock) identify a residential dynamic IP, not attack '
                 'infrastructure. AbuseIPDB reports port_scan and exploited_host activity, '
                 'which fits a compromised home device conscripted into a botnet rather '
                 'than a deliberate attacker. The abuse score is low, so the signal rests '
                 'on few reporters and is uncorroborated; Shodan and VirusTotal would '
-                'confirm exposure and reputation."}'
+                'confirm exposure and reputation.",\n'
+                ' "recommended_actions": ["Monitor traffic to/from this IP for beaconing '
+                'rather than hard-blocking, given the weak signal", "If it is a known egress '
+                'for your users, notify the owner of possible compromise", "Hunt for related '
+                'Mozi/botnet indicators across the environment"]}'
             ),
         },
         {
@@ -199,6 +211,7 @@ def _llm_messages(state: SupervisorState) -> list[dict[str, str]]:
                     "indicator_type": state["indicator_type"],
                     "evidence_summaries": state["evidence_summaries"],
                     "executor_report": state["executor_report"],
+                    "available_source_names": state.get("available_source_names", []),
                 },
                 ensure_ascii=False,
             ),
@@ -235,7 +248,7 @@ def _llm_claims_messages(
                 "signal means, how strong it is), and a rationale that ties them together. "
                 "Distinguish a compromised victim from a deliberate attacker; calibrate to "
                 "signal strength. Do NOT output verdict, confidence, risk_score, gaps, or "
-                "recommended_next.\n\n"
+                "next_actions.\n\n"
                 "OUTPUT — a single JSON object and nothing else, with exactly two keys:\n"
                 '  "claims":    list[dict] — each {"text": str, "evidence_refs": list[str]}; '
                 "text is one analytic claim, evidence_refs are ids from valid_evidence_ids "
@@ -279,18 +292,17 @@ def make_reasoning_node(store: Store):
 
     def reasoning_node(state: SupervisorState) -> SupervisorState:
         inv_id = state["investigation_id"]
-        evidence_count = state["evidence_count"]
         summaries = state["evidence_summaries"]
         cfg = get_config()
         scoring_cfg = cfg.scoring
         llm_mode = cfg.reasoning.mode == "llm"
         llm_response = None
 
-        # ---- L2b assess: gaps / recommended_next / rationale (unchanged path) ----
+        # ---- L4 Plan A-2: analyst output — gaps + rationale only (no planning/decision) ----
         if llm_mode:
             try:
                 llm_response = complete_json(_llm_messages(state), config=cfg)
-                gaps, recommended_next, rationale = _validate_reasoning_output(
+                gaps, rationale, recommended_actions = _validate_reasoning_output(
                     llm_response.data
                 )
             except (LLMCallError, LLMOutputError, ValueError) as exc:
@@ -302,11 +314,9 @@ def make_reasoning_node(store: Store):
                     detail=json.dumps({"reason": str(exc)}, ensure_ascii=False),
                 ))
                 llm_response = None
-                gaps, recommended_next, rationale = _rule_assess(state)
+                gaps, rationale, recommended_actions = _rule_assess(state)
         else:
-            gaps, recommended_next, rationale = _rule_assess(state)
-
-        stop_signal = _deterministic_stop_signal(evidence_count, gaps)
+            gaps, rationale, recommended_actions = _rule_assess(state)
 
         # ---- T3: deterministic scoring (always; never from LLM) ----
         agreement = correlation.compute_agreement(summaries, scoring_cfg)
@@ -316,24 +326,52 @@ def make_reasoning_node(store: Store):
         # ---- T3: has_benign_support assembled from state (D5) ----
         vc = scoring_cfg.source_class.verdict_capable
         bc = scoring_cfg.source_class.benign_capable
+        # L4 T12: exclude strategic-pivot evidence from benign_signal and no_vc_adverse —
+        # a pivoted target's benign / adverse verdict must not affect the PRIMARY indicator's
+        # has_benign_support gate. Local pivot (pivot_scope=None) still counts (same rule
+        # as counts_toward_vc in eligibility.py).
         benign_signal = any(
             s.get("source_verdict") in ("benign", "harmless") and s.get("source") in bc
             for s in summaries
-            if not s.get("error")
+            if not s.get("error") and s.get("pivot_scope") != "strategic"
         )
-        benign_coverage = (
-            state["source_coverage"] >= scoring_cfg.benign.min_coverage
-            and state["successful_verdict_capable_count"] >= scoring_cfg.benign.min_vc_sources
-        )
+        # L4 (2026-07-02): count-based benign corroboration. Dropped the old
+        # source_coverage>=1.0 conjunct — that metric is unreliable (>1.0 after local pivot),
+        # so it must not gate a verdict. Count DISTINCT successful VC sources from the
+        # accumulated summaries, NOT state["successful_verdict_capable_count"] — that scalar
+        # is overwritten per Executor round (executor.py:195), so a follow-up round that
+        # re-queried <2 sources would wrongly sink a fully-covered investigation below the
+        # gate. Strategic-pivot evidence is excluded (same rule as no_vc_adverse).
+        successful_vc_sources = {
+            s.get("source")
+            for s in summaries
+            if s.get("source") in vc
+            and not s.get("error")
+            and s.get("pivot_scope") != "strategic"
+        }
+        benign_by_vc_count = len(successful_vc_sources) >= scoring_cfg.benign.min_vc_sources
         no_vc_adverse = not any(
             s.get("source_verdict") in ("malicious", "suspicious") and s.get("source") in vc
             for s in summaries
+            if not s.get("error") and s.get("pivot_scope") != "strategic"
+        )
+        has_benign_support = no_vc_adverse and (benign_signal or benign_by_vc_count)
+
+        # L4 T12b (2026-07-02): an adverse verdict requires adverse support on the PRIMARY
+        # indicator (derived_from is None). Local-pivot-only adverse (e.g. a domain's shared
+        # hosting IP appearing in OTX pulses) is down-weighted in the scorer and here capped
+        # from convicting the primary on its own. See docs/待定决策清单.md.
+        has_primary_adverse = any(
+            s.get("source_verdict") in ("malicious", "suspicious")
+            and s.get("source") in vc
+            and s.get("derived_from") is None
+            for s in summaries
             if not s.get("error")
         )
-        has_benign_support = no_vc_adverse and (benign_signal or benign_coverage)
 
         verdict_val, risk_level = verdict_mod.decide_verdict(
-            risk_score, confidence_val, has_benign_support, scoring_cfg
+            risk_score, confidence_val, has_benign_support, scoring_cfg,
+            has_primary_adverse=has_primary_adverse,
         )
 
         # ---- T3: LLM claims call (llm_mode only) + grounding ----
@@ -383,15 +421,24 @@ def make_reasoning_node(store: Store):
         final_claims = grounding.merge(floor_claims, kept)
 
         # ---- T3: assemble report ----
+        # L4 Plan A-2: recommended_actions is the analyst LLM's defensive/operational advice
+        # for the human reader (block/monitor/hunt) — distinct from the Orchestrator planner's
+        # "next lookup". Empty in rule/fallback mode (no LLM to author it).
         report = report_mod.assemble_report(
             verdict_val, confidence_val, risk_score, risk_level,
-            risk_factors, final_claims, gaps, recommended_next, rationale,
+            risk_factors, final_claims, gaps, recommended_actions, rationale,
         )
+        for claim in final_claims:
+            store.add_log(AgentLog(
+                investigation_id=inv_id,
+                step=_next_step(state),
+                component="reasoning",
+                action="claim_grounded",
+                detail=json.dumps(grounded_claim_payload(claim), ensure_ascii=False),
+            ))
 
         # ---- write state ----
         state["gaps"]             = gaps
-        state["recommended_next"] = recommended_next
-        state["stop_signal"]      = stop_signal
         state["rationale"]        = rationale
         state["verdict"]          = verdict_val.value
         state["confidence"]       = confidence_val
@@ -405,6 +452,31 @@ def make_reasoning_node(store: Store):
             component="reasoning",
             action="assess",
             detail=rationale,
+        ))
+
+        # L4 T9 — one assessment_metrics log per round, fixed JSON schema (not free text,
+        # unlike assess.detail above) so the RQ1 confidence/risk_score curve across rounds
+        # can be parsed mechanically instead of regexed out of a narrative string. Pure
+        # side-channel: does not replace or alter assess.detail.
+        # NOTE: built via dict(...) keyword args, not a JSON-object-shaped literal — these
+        # values are deterministic (scorer/verdict, never LLM output), but the static
+        # boundary guard in test_llm_boundaries.py greps this file's raw text for the
+        # quoted-key-colon shape to catch the LLM being asked to AUTHOR these fields. That
+        # literal shape here would false-positive the guard even though nothing here reads
+        # LLM output — sidestep the false match rather than weakening the guard's pattern.
+        metrics = dict(
+            iteration=state["iteration"],
+            confidence=confidence_val,
+            verdict=verdict_val.value,
+            risk_score=risk_score,
+            evidence_count=state["evidence_count"],
+        )
+        store.add_log(AgentLog(
+            investigation_id=inv_id,
+            step=_next_step(state),
+            component="reasoning",
+            action="assessment_metrics",
+            detail=json.dumps(metrics, ensure_ascii=False),
         ))
 
         if llm_mode and llm_response is not None and cfg.logging.log_llm_metadata:

@@ -65,7 +65,11 @@ class ConfidenceParams:
 
 @dataclass(frozen=True)
 class BenignGate:
-    min_coverage: float
+    # L4 (2026-07-02): benign-by-corroboration is now COUNT-based only. The old
+    # source_coverage>=1.0 requirement was dropped — the source_coverage metric is
+    # unreliable (>1.0 after local pivot; denominator bug, see 待定决策清单) so it must
+    # not gate a verdict. Benign now needs >=min_vc_sources successful VC sources and
+    # (via has_benign_support) no adverse signal.
     min_vc_sources: int
 
 
@@ -87,6 +91,12 @@ class ScoringConfig:
     source_class: SourceClass
     source_reliability: dict[str, float]
     infrastructure_context: dict[str, float]  # reserved/inactive in L3 (decision B)
+    # L4 (2026-07-02): local-pivot adverse discount. A locally-pivoted target's adverse
+    # source_score contributes to the PRIMARY indicator's malicious_signal/recency at this
+    # weight (<1) — "降权", so a shared hosting IP's reputation cannot fully drive the domain
+    # verdict. Coupled with the has_primary_adverse verdict gate ("封顶": pivot alone cannot
+    # convict). See docs/待定决策清单.md. L3.5-calibratable.
+    pivot_adverse_discount: float = 0.5
 
     @property
     def active_factors(self) -> frozenset[str]:
@@ -107,6 +117,71 @@ class ScoringConfig:
 
 
 @dataclass(frozen=True)
+class EarlyStopConfig:
+    """L4 T1 — early-stop sufficiency thresholds. Deliberately NOT folded into ScoringConfig:
+    early stop is a stop-condition gate (Orchestrator concern), scoring is report content (D3).
+
+    `min_score` is a per-source `source_score` floor — NOT the same dimension as
+    `ScoringConfig.thresholds` (those band the aggregate `risk_score`). It is coupled to the
+    adapter-level verdict banding (D-f/g/h) instead: those decide where a single source's
+    `source_verdict` flips to malicious/suspicious around this same value. Changing D-f/g/h
+    without revisiting `min_score` (or vice versa) silently drifts the early-stop gate out of
+    sync with what "one source agreeing" actually means — must be co-calibrated at L3.5.
+    """
+
+    min_agreeing: int
+    min_score: float
+
+
+@dataclass(frozen=True)
+class PlannerConfig:
+    """L4 T3 — Orchestrator-side planner knob. `max_actions_per_round=None` means
+    "unbounded" (v0: take every next_action, no priority_hint-based top-K). Activating a
+    finite K is an Orchestrator-only change (T5) gated on the L3.5 dev-set check documented
+    in L4_任务拆解.md — see "priority_hint 激活条件"."""
+
+    max_actions_per_round: int | None
+
+
+@dataclass(frozen=True)
+class PivotConfig:
+    """L4 T10/T11 — strategic pivot harness (Phase 3). Ships disabled (`enabled=False`
+    v0), same "build but don't enable" pattern as URLHaus: candidate extraction (T10) and
+    the filter/planning harness (T11) are fully built but never invoked by default.
+
+    `allowed_relations` restricts WHICH relations T10 bothers extracting at all — it is
+    the selectivity WHITELIST (only strong/medium relations that introduce a genuinely
+    NEW indicator; see L4落地清单.md "strategic pivot harness v0").
+
+    T11 scope decision: this harness PLANS a pivot (filters candidates, constructs what
+    the subgoal would be, logs it for observability) but does NOT loop the graph into
+    EXECUTING it. T12 (pivot_scope isolation) is done and makes execution SAFE, but
+    the graph-level dispatch — routing Orchestrator to actually send a pivot subgoal to
+    Executor — belongs to a separate task (T13, not yet scheduled). Until T13 lands,
+    pivot_plan is observable and inert. See also already_pivoted_count note below.
+
+    max_entities_per_attribute: selectivity gate (D-b) — a candidate value whose
+    group_size exceeds this is shared by too many entities to be a meaningful pivot
+    (noise, not signal) and is dropped, gated by exclude_shared_infra.
+    max_breadth: per-round cap on how many surviving candidates to plan for.
+    max_total: hard cap on total pivot objects for the whole investigation (depth-0
+    only is ever populated today — see the class docstring above on why depth-1+
+    isn't wired yet).
+    max_depth: documented for D-b completeness; not yet enforced in code because
+    there is no recursive extraction loop to bound (T10 only ever extracts from
+    depth-0 evidence) — enforcing it now would be code with nothing to constrain.
+    """
+
+    enabled: bool
+    allowed_relations: frozenset[str]
+    max_entities_per_attribute: int
+    max_depth: int
+    max_breadth: int
+    max_total: int
+    exclude_shared_infra: bool
+
+
+@dataclass(frozen=True)
 class AppConfig:
     llm: LLMConfig
     reasoning: ReasoningConfig
@@ -114,15 +189,33 @@ class AppConfig:
     # Defaults to runnable scoring config so call sites that build AppConfig directly (e.g. LLM
     # wrapper tests) need not specify it. load_config() always supplies the parsed one.
     scoring: ScoringConfig = field(default_factory=lambda: _load_scoring({}))
+    early_stop: EarlyStopConfig = field(
+        default_factory=lambda: EarlyStopConfig(min_agreeing=2, min_score=0.5)
+    )
+    planner: PlannerConfig = field(
+        default_factory=lambda: PlannerConfig(max_actions_per_round=None)
+    )
+    pivot: PivotConfig = field(
+        default_factory=lambda: PivotConfig(
+            enabled=False,
+            allowed_relations=frozenset({"same_otx_pulse", "passive_dns_recent"}),
+            max_entities_per_attribute=10,
+            max_depth=1,
+            max_breadth=3,
+            max_total=5,
+            exclude_shared_infra=True,
+        )
+    )
 
 
 _DEFAULT_SCORING: dict[str, Any] = {
     "weights": {"malicious_signal": 0.55, "recency": 0.15, "infrastructure_context": 0.20},
     "conflict_penalty": 0.10,
+    "pivot_adverse_discount": 0.5,
     "thresholds": {"malicious": 0.70, "suspicious": 0.40},
     "risk_level": {"medium": 0.40, "high": 0.70, "critical": 0.90},
     "confidence": {"k": 0.7, "floor": 0.2},
-    "benign": {"min_coverage": 1.0, "min_vc_sources": 2},
+    "benign": {"min_vc_sources": 2},
     "source_class": {
         "verdict_capable": ["abuseipdb", "virustotal", "otx", "urlhaus"],
         "context": ["dns", "whois", "shodan"],
@@ -188,10 +281,11 @@ def _load_scoring(raw: dict[str, Any]) -> ScoringConfig:
             medium=float(rl["medium"]), high=float(rl["high"]), critical=float(rl["critical"])
         ),
         confidence=ConfidenceParams(k=float(cf["k"]), floor=float(cf["floor"])),
-        benign=BenignGate(min_coverage=float(bn["min_coverage"]), min_vc_sources=int(bn["min_vc_sources"])),
+        benign=BenignGate(min_vc_sources=int(bn["min_vc_sources"])),
         source_class=SourceClass(verdict_capable=verdict_capable, context=context, benign_capable=benign_capable),
         source_reliability={str(k): float(v) for k, v in s["source_reliability"].items()},
         infrastructure_context={str(k): float(v) for k, v in s["infrastructure_context"].items()},
+        pivot_adverse_discount=float(s.get("pivot_adverse_discount", 0.5)),
     )
 
 
@@ -230,6 +324,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     key_env = str(llm_raw.get("api_key_env", ""))
     response_format = llm_raw.get("response_format")
 
+    early_stop_raw = raw.get("early_stop", {})
+    planner_raw = raw.get("planner", {})
+    max_actions = planner_raw.get("max_actions_per_round")
+    pivot_raw = raw.get("pivot", {})
+    pivot_default_relations = ["same_otx_pulse", "passive_dns_recent"]
+
     return AppConfig(
         llm=LLMConfig(
             model=str(llm_raw["model"]),
@@ -246,6 +346,24 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             log_llm_metadata=bool(logging_raw.get("log_llm_metadata", True))
         ),
         scoring=_load_scoring(raw),
+        early_stop=EarlyStopConfig(
+            min_agreeing=int(early_stop_raw.get("min_agreeing", 2)),
+            min_score=float(early_stop_raw.get("min_score", 0.5)),
+        ),
+        planner=PlannerConfig(
+            max_actions_per_round=int(max_actions) if max_actions is not None else None,
+        ),
+        pivot=PivotConfig(
+            enabled=bool(pivot_raw.get("enabled", False)),
+            allowed_relations=frozenset(
+                str(r) for r in pivot_raw.get("allowed_relations", pivot_default_relations)
+            ),
+            max_entities_per_attribute=int(pivot_raw.get("max_entities_per_attribute", 10)),
+            max_depth=int(pivot_raw.get("max_depth", 1)),
+            max_breadth=int(pivot_raw.get("max_breadth", 3)),
+            max_total=int(pivot_raw.get("max_total", 5)),
+            exclude_shared_infra=bool(pivot_raw.get("exclude_shared_infra", True)),
+        ),
     )
 
 

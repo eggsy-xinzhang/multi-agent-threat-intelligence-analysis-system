@@ -1,0 +1,145 @@
+{
+    "data": [
+        {
+            "id": "185.220.101.47torexit.net-137.ampr.org",
+            "type": "resolution",
+            "links": {
+                "self": "https://www.virustotal.com/api/v3/resolutions/185.220.101.47torexit.net-137.ampr.org"
+            },
+            "attributes": {
+                "host_name_last_analysis_stats": {
+                    "malicious": 0,
+                    "suspicious": 0,
+                    "undetected": 36,
+                    "harmless": 55,
+                    "timeout": 0
+                },
+                "ip_address": "185.220.101.47",
+                "resolver": "VirusTotal",
+                "host_name": "torexit.net-137.ampr.org",
+                "date": 1719143239,
+                "ip_address_last_analysis_stats": {
+                    "malicious": 14,
+                    "suspicious": 3,
+                    "undetected": 29,
+                    "harmless": 45,
+                    "timeout": 0
+                }
+            }
+        },
+        {
+            "id": "185.220.101.47block2.mmms.eu",
+            "type": "resolution",
+            "links": {
+                "self": "https://www.virustotal.com/api/v3/resolutions/185.220.101.47block2.mmms.eu"
+            },
+            "attributes": {
+                "host_name_last_analysis_stats": {
+                    "malicious": 1,
+                    "suspicious": 0,
+                    "undetected": 37,
+                    "harmless": 53,
+                    "timeout": 0
+                },
+                "ip_address": "185.220.101.47",
+                "resolver": "VirusTotal",
+                "host_name": "block2.mmms.eu",
+                "date": 1662234798,
+                "ip_address_last_analysis_stats": {
+                    "malicious": 14,
+                    "suspicious": 3,
+                    "undetected": 29,
+                    "harmless": 45,
+                    "timeout": 0
+                }
+            }
+        },
+        {
+            "id": "185.220.101.47tor-exit-47.for-privacy.net",
+            "type": "resolution",
+            "links": {
+                "self": "https://www.virustotal.com/api/v3/resolutions/185.220.101.47tor-exit-47.for-privacy.net"
+            },
+            "attributes": {
+                "host_name_last_analysis_stats": {
+                    "malicious": 0,
+                    "suspicious": 0,
+                    "undetected": 34,
+                    "harmless": 57,
+                    "timeout": 0
+                },
+                "ip_address": "185.220.101.47",
+                "resolver": "VirusTotal",
+                "host_name": "tor-exit-47.for-privacy.net",
+                "date": 1632157026,
+                "ip_address_last_analysis_stats": {
+                    "malicious": 14,
+                    "suspicious": 3,
+                    "undetected": 29,
+                    "harmless": 45,
+                    "timeout": 0
+                }
+            }
+        },
+        {
+            "id": "185.220.101.47seed.nu.crypto-daio.co.uk",
+            "type": "resolution",
+            "links": {
+                "self": "https://www.virustotal.com/api/v3/resolutions/185.220.101.47seed.nu.crypto-daio.co.uk"
+            },
+            "attributes": {
+                "host_name_last_analysis_stats": {
+                    "malicious": 1,
+                    "suspicious": 0,
+                    "undetected": 35,
+                    "harmless": 55,
+                    "timeout": 0
+                },
+                "ip_address": "185.220.101.47",
+                "resolver": "VirusTotal",
+                "host_name": "seed.nu.crypto-daio.co.uk",
+                "date": 1544306730,
+                "ip_address_last_analysis_stats": {
+                    "malicious": 14,
+                    "suspicious": 3,
+                    "undetected": 29,
+                    "harmless": 45,
+                    "timeout": 0
+                }
+            }
+        },
+        {
+            "id": "185.220.101.47seed.bc.crypto-daio.co.uk",
+            "type": "resolution",
+            "links": {
+                "self": "https://www.virustotal.com/api/v3/resolutions/185.220.101.47seed.bc.crypto-daio.co.uk"
+            },
+            "attributes": {
+                "host_name_last_analysis_stats": {
+                    "malicious": 2,
+                    "suspicious": 0,
+                    "undetected": 34,
+                    "harmless": 55,
+                    "timeout": 0
+                },
+                "ip_address": "185.220.101.47",
+                "resolver": "VirusTotal",
+                "host_name": "seed.bc.crypto-daio.co.uk",
+                "date": 1540897261,
+                "ip_address_last_analysis_stats": {
+                    "malicious": 14,
+                    "suspicious": 3,
+                    "undetected": 29,
+                    "harmless": 45,
+                    "timeout": 0
+                }
+            }
+        }
+    ],
+    "meta": {
+        "count": 5
+    },
+    "links": {
+        "self": "https://www.virustotal.com/api/v3/ip_addresses/185.220.101.47/resolutions?limit=10"
+    }
+}

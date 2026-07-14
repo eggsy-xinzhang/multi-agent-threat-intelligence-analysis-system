@@ -66,13 +66,16 @@ def test_reasoning_tools_import_no_litellm() -> None:
 
 
 def test_reasoning_validator_rejects_unstructured_llm_output() -> None:
+    # L4 Plan A-2: Reasoning is analyst-only — its output is {gaps, rationale}. Any planning
+    # or scoring field (next_actions, decision, confidence, stop_signal) must be rejected.
     from app.agents.reasoning import _validate_reasoning_output
 
     invalid_payloads = [
-        {"gaps": [], "rationale": "missing recommended_next"},
-        {"gaps": "none", "recommended_next": [], "rationale": "wrong type"},
-        {"gaps": [], "recommended_next": [], "rationale": "x", "confidence": 0.99},
-        {"gaps": [], "recommended_next": [], "rationale": "x", "stop_signal": True},
+        {"gaps": []},  # missing rationale
+        {"gaps": "none", "rationale": "wrong type"},
+        {"gaps": [], "rationale": "x", "confidence": 0.99},
+        {"gaps": [], "rationale": "x", "next_actions": []},
+        {"gaps": [], "rationale": "x", "decision": "stop"},
     ]
 
     for payload in invalid_payloads:

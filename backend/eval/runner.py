@@ -22,6 +22,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from app.agents.graph import run_supervisor_system
 from app.baselines.b0 import run_single_llm_baseline
 from app.models import IndicatorType, InvestigationResult
@@ -102,7 +106,7 @@ def run_eval(
     cases_data = load_dataset(dataset_path, splits=splits)
     case_metrics = [
         _run_one_case(
-            case, runner_fn, _enabled_source_count(case["type"]), session_factory,
+            case, runner_fn, session_factory,
             runner_supports_verdict=supports_verdict,
         )
         for case in cases_data
@@ -122,25 +126,38 @@ def run_eval(
     return summary
 
 
-def _enabled_source_count(indicator_type_str: str) -> int:
-    """Count CALLABLE sources for this indicator type (D5: enabled AND key-available).
+def _coverage_denominator(
+    indicator_type_str: str, result: InvestigationResult | None
+) -> int:
+    """Callable-source count for the coverage DENOMINATOR, expanded to cover local pivot.
 
-    Must use `is_callable`, not raw `enabled`: a key-gated source enabled without its key
-    (e.g. abuseipdb/virustotal in a keyless run) is not actually reachable, so counting it
-    would inflate the coverage denominator and break the 0..1 invariant — the exact D5 bug.
-    This mirrors the Executor's own coverage denominator.
+    Uses `is_callable`, not raw `enabled`: a key-gated source enabled without its key
+    (e.g. abuseipdb/virustotal in a keyless run) is not reachable, so counting it would
+    inflate the denominator and break the 0..1 invariant (the D5 bug).
+
+    The numerator (distinct reached sources) can include IP-only sources such as AbuseIPDB
+    queried after a domain→IP local pivot. Counting only the PRIMARY indicator type's sources
+    then pushes coverage above 1.0 (the >100% seen on pivoted domain cases). So when the run
+    locally pivoted (any evidence carries derived_from), expand the denominator to the UNION of
+    callable sources over the primary type AND the pivot target type. Local pivot is domain→IP
+    (the Executor's only pivot), so the expansion target is IndicatorType.ip. Union, not sum, so
+    a source callable for both types (e.g. otx) is counted once.
     """
-    ind_type = IndicatorType(indicator_type_str)
-    return sum(
-        1 for s in _registry.plan_for(ind_type).sources
+    types = {IndicatorType(indicator_type_str)}
+    if result is not None and any(ev.derived_from for ev in result.evidence):
+        types.add(IndicatorType.ip)
+    callable_sources = {
+        s
+        for t in types
+        for s in _registry.plan_for(t).sources
         if _registry.config_for(s).is_callable()
-    )
+    }
+    return len(callable_sources)
 
 
 def _run_one_case(
     case: DatasetCase,
     runner_fn: Callable[..., InvestigationResult],
-    enabled_source_count: int,
     session_factory: Callable,
     runner_supports_verdict: bool = False,
 ) -> CaseMetrics:
@@ -156,6 +173,8 @@ def _run_one_case(
     finally:
         session.close()
     latency_ms = (time.monotonic() - start) * 1000
+    # Denominator computed AFTER the run: it depends on whether a local pivot fired.
+    enabled_source_count = _coverage_denominator(case["type"], result)
     return compute_case_metrics(
         result, case, enabled_source_count, error=error, latency_ms=latency_ms,
         runner_supports_verdict=runner_supports_verdict,

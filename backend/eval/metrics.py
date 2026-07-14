@@ -16,6 +16,7 @@ D10 verdict_accuracy semantics (two distinct None meanings — do not conflate):
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,6 +42,21 @@ class CaseMetrics:
     factors: list[dict] = field(default_factory=list)  # FactorScore dicts for L3.5 calibration
     latency_ms: float | None = None
     error: str | None = None        # exception message when pipeline_success is False
+
+    # --- Aggregation raw material (added 2026-07-02 for eval.report) -------------
+    # These are per-case facts pulled straight from the result/logs. All aggregation
+    # (confusion matrix, FPR, grounding rate, cost) happens in eval.report, never here.
+    gold_label: str = "unknown"     # dataset label — needed for confusion matrix / FPR
+    stop_reason: str | None = None  # result.stop_reason (adaptive-stop metric)
+    iterations: int | None = None   # result.iterations (investigation-depth metric)
+    report_present: bool = False    # result.report is not None (format-stability metric)
+    claim_count: int | None = None  # len(report.evidence_claims); None when no report
+    invalid_ref_count: int | None = None    # claim refs pointing at no valid evidence id
+    empty_ref_claim_count: int | None = None  # claims carrying zero evidence refs
+    grounding_fallback_count: int = 0        # count of logs with action=grounding_fallback
+    prompt_tokens: int | None = None         # summed over llm_metadata logs; None if unlogged
+    completion_tokens: int | None = None     # summed over llm_metadata logs; None if unlogged
+    total_tokens: int | None = None          # prompt + completion; None if neither logged
 
 
 def compute_case_metrics(
@@ -84,9 +100,28 @@ def compute_case_metrics(
             factors=[],
             latency_ms=latency_ms,
             error=error,
+            gold_label=gold,
+            stop_reason=None,
+            iterations=None,
+            report_present=False,
+            claim_count=None,
+            invalid_ref_count=None,
+            empty_ref_claim_count=None,
+            grounding_fallback_count=0,
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
         )
 
-    pipeline_success = result.status == InvestigationStatus.completed
+    # L4 T8 fallout: `uncertain` is now a real, frequently-reached terminal status (a
+    # stopped investigation with no decisive verdict — see resolve_terminal_status()).
+    # pipeline_success measures whether the RUN finished without crashing, a separate
+    # concern from verdict_accuracy (decisiveness/correctness). An honest "uncertain"
+    # is a successful pipeline run, not a failure — only `failed` (crash) and `running`
+    # (never reached a terminal state — a bug elsewhere) are NOT pipeline_success.
+    pipeline_success = result.status in (
+        InvestigationStatus.completed, InvestigationStatus.uncertain
+    )
 
     query_count = sum(1 for log in result.logs if log.action in _ACTIVE)
 
@@ -115,6 +150,15 @@ def compute_case_metrics(
     if result.report is not None:
         factors = [f.model_dump() for f in result.report.risk_factors]
 
+    # Aggregation raw material (2026-07-02) — pulled from result/logs, not re-scored.
+    grounding_fallback_count = sum(
+        1 for log in result.logs if log.action == "grounding_fallback"
+    )
+    report_present, claim_count, invalid_ref_count, empty_ref_claim_count = (
+        _grounding_counts(result)
+    )
+    prompt_tokens, completion_tokens, total_tokens = _token_totals(result)
+
     return CaseMetrics(
         case_id=case["id"],
         indicator=case["indicator"],
@@ -129,7 +173,70 @@ def compute_case_metrics(
         factors=factors,
         latency_ms=latency_ms,
         error=None,
+        gold_label=str(case.get("label", "unknown")),
+        stop_reason=result.stop_reason,
+        iterations=result.iterations,
+        report_present=report_present,
+        claim_count=claim_count,
+        invalid_ref_count=invalid_ref_count,
+        empty_ref_claim_count=empty_ref_claim_count,
+        grounding_fallback_count=grounding_fallback_count,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
     )
+
+
+def _token_totals(result: InvestigationResult) -> tuple[int | None, int | None, int | None]:
+    """Sum prompt/completion tokens across all llm_metadata logs.
+
+    Returns (prompt, completion, total). Each stays None if no llm_metadata log
+    carried that field (e.g. B1 with no LLM call, or a provider that returns no
+    usage) — None means "not measured", never "zero cost".
+    """
+    prompt: int | None = None
+    completion: int | None = None
+    for log in result.logs:
+        if log.action != "llm_metadata":
+            continue
+        try:
+            meta = json.loads(log.detail)
+        except (ValueError, TypeError):
+            continue
+        pt = meta.get("prompt_tokens")
+        ct = meta.get("completion_tokens")
+        if pt is not None:
+            prompt = (prompt or 0) + int(pt)
+        if ct is not None:
+            completion = (completion or 0) + int(ct)
+    if prompt is None and completion is None:
+        return None, None, None
+    return prompt, completion, (prompt or 0) + (completion or 0)
+
+
+def _grounding_counts(
+    result: InvestigationResult,
+) -> tuple[bool, int | None, int | None, int | None]:
+    """Inspect the FINAL report for grounding health.
+
+    Returns (report_present, claim_count, invalid_ref_count, empty_ref_claim_count).
+    A ref is invalid when it points at no evidence id whose fetch succeeded
+    (error is None). This measures the report the user actually sees — the
+    Reasoning grounding guard runs earlier; grounding_fallback logs count how
+    often it fired, this counts what still leaked through.
+    """
+    if result.report is None:
+        return False, None, None, None
+    valid_ids = {ev.id for ev in result.evidence if ev.error is None}
+    invalid = 0
+    empty = 0
+    for claim in result.report.evidence_claims:
+        if not claim.evidence_refs:
+            empty += 1
+        for ref in claim.evidence_refs:
+            if ref not in valid_ids:
+                invalid += 1
+    return True, len(result.report.evidence_claims), invalid, empty
 
 
 def _score_verdict(

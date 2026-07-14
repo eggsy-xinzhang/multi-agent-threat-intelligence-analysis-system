@@ -19,11 +19,21 @@ def _result(status: InvestigationStatus) -> InvestigationResult:
 
 
 # ---------------------------------------------------------------------------
-# D6 语义：pipeline_success == (status == completed)
+# pipeline_success 语义（L4 T8 修订）：status in {completed, uncertain} —
+# 衡量"跑完没崩"，跟 verdict_accuracy(对不对/有没有判出来)是两件事。
+# uncertain 现在是真实可达的终态（resolve_terminal_status），一次诚实的"证据不足"
+# 是成功的 pipeline run，不该被算成失败。只有 failed(崩溃)/running(没到终态,别处的 bug)
+# 不算 pipeline_success。
 # ---------------------------------------------------------------------------
 
 def test_completed_result_is_pipeline_success() -> None:
     m = compute_case_metrics(_result(InvestigationStatus.completed), _CASE, _ENABLED)
+    assert m.pipeline_success is True
+
+
+def test_uncertain_result_is_pipeline_success() -> None:
+    # L4 T8: 跑完了、诚实地停在"证据不足"，不是 pipeline 失败。
+    m = compute_case_metrics(_result(InvestigationStatus.uncertain), _CASE, _ENABLED)
     assert m.pipeline_success is True
 
 

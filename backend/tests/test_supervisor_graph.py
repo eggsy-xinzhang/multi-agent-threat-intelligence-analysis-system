@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
+from typing import cast
+
 import pytest
 
 from app.agents.graph import run_supervisor_system
 from app.core.config import AppConfig, LLMConfig, LoggingConfig, ReasoningConfig
-from app.models import InvestigationStatus
+from app.models import Evidence, IndicatorType, InvestigationStatus, Source, SourcePlan
+from app.osint.registry import SourceConfig, SourceRegistry
 from app.service import run_fixed_pipeline
 
 
@@ -29,8 +33,12 @@ def _reasoning_cfg(mode: str = "rule") -> AppConfig:
 class TestSupervisorGraph:
 
     def test_run_supervisor_system_domain(self, tmp_db_store, mock_fetchers):
+        # L4 T8: dns/whois are context sources -> verdict ends up "unknown" -> status
+        # is correctly "uncertain" (T8's literal completion criterion: context-only ->
+        # uncertain), not "completed" — a stopped investigation with no decisive verdict
+        # must not be reported as having succeeded.
         r = run_supervisor_system("example.com", store=tmp_db_store, max_iterations=3)
-        assert r.status == InvestigationStatus.completed
+        assert r.status == InvestigationStatus.uncertain
         assert r.iterations >= 1
         assert r.stop_reason is not None
         assert len(r.evidence) >= 1
@@ -78,7 +86,10 @@ class TestSupervisorGraph:
     def test_orchestrator_is_investigation_level_only(self, tmp_db_store, mock_fetchers):
         r = run_supervisor_system("example.com", store=tmp_db_store)
         orch_actions = {l.action for l in r.logs if l.component == "orchestrator"}
-        assert orch_actions <= {"plan", "route", "stop", "strategic_pivot_considered", "report_finalized"}
+        assert orch_actions <= {
+            "plan", "route_guard", "stop", "report_finalized",
+            "strategic_pivot_planned", "llm_metadata", "plan_fallback",
+        }
 
     def test_decision_trail_has_three_roles(self, tmp_db_store, mock_fetchers):
         r = run_supervisor_system("example.com", store=tmp_db_store)
@@ -88,25 +99,33 @@ class TestSupervisorGraph:
         r = run_supervisor_system("8.8.8.8", store=tmp_db_store)
         assert not any(l.action == "local_pivot" for l in r.logs)
 
-    def test_stop_reason_is_l2a_valid(self, tmp_db_store, mock_fetchers):
+    def test_stop_reason_is_valid(self, tmp_db_store, mock_fetchers):
+        # NOTE: this run uses the ambient config (reasoning.mode=llm, ie. hits the real
+        # LLM) — its decision/next_actions content is not deterministic. Under Plan A the
+        # LLM owns stop/continue, so the outcome may be llm_stop (LLM chose stop, or rule
+        # fallback derived it), no_further_leads (continue with nothing to act on), or
+        # max_iterations (safety cap). Any of these is valid.
         r = run_supervisor_system("example.com", store=tmp_db_store)
-        assert r.stop_reason in {"sufficient", "no_further_leads", "max_iterations"}
+        assert r.stop_reason in {
+            "llm_stop", "no_further_leads", "max_iterations",
+        }
 
     def test_b1_non_regression(self, tmp_db_store, mock_fetchers):
         r = run_fixed_pipeline("example.com", store=tmp_db_store)
         assert r.iterations == 0 and r.stop_reason is None
 
     def test_system_graph_llm_reasoning_mode(self, monkeypatch, tmp_db_store, mock_fetchers):
+        # L4 Plan A-2: the Reasoning analyst runs in LLM mode (stubbed); the Orchestrator
+        # planner is pinned to rule mode so routing is deterministic (no gaps -> end).
         monkeypatch.setattr("app.agents.reasoning.get_config",
                             lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr("app.agents.orchestrator.get_config",
+                            lambda: _reasoning_cfg(mode="rule"))
 
         def fake_complete_json(messages, config=None):
             class R:
-                data = {
-                    "gaps": [],
-                    "recommended_next": [],
-                    "rationale": "LLM says enough evidence.",
-                }
+                data = {"gaps": [], "rationale": "LLM says enough evidence.",
+                        "recommended_actions": []}
                 model = "fake-model"
                 latency_ms = 5.0
                 prompt_tokens = 10
@@ -118,7 +137,10 @@ class TestSupervisorGraph:
 
         r = run_supervisor_system("example.com", store=tmp_db_store)
 
-        assert r.stop_reason == "sufficient"
+        # Analyst returned no gaps -> the rule planner concludes with no_further_leads. This
+        # test's purpose is the llm_metadata/assess-detail assertions: the Reasoning node
+        # stayed in LLM mode (did not fall back to rule).
+        assert r.stop_reason == "no_further_leads"
         assert any(
             l.component == "reasoning" and l.action == "llm_metadata" for l in r.logs
         )
@@ -127,3 +149,125 @@ class TestSupervisorGraph:
             for l in r.logs
             if l.action == "assess"
         )
+
+    def test_multi_round_loop_then_stop_via_planner(self, monkeypatch, tmp_db_store, mock_fetchers):
+        # L4 Plan A-2 end-to-end: the ORCHESTRATOR LLM planner drives the ReAct loop. It
+        # routes reasoning after each executor round, re-queries whois once (a duplicate,
+        # zero new evidence), then ends. Verifies >=2 executor rounds, the planner's executor
+        # route actually reaches Executor, and the final report reflects the LAST round only.
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+        monkeypatch.setattr("app.agents.orchestrator.get_config",
+                            lambda: _reasoning_cfg(mode="llm"))
+
+        class _R:
+            def __init__(self, data: dict) -> None:
+                self.data = data
+                self.latency_ms = 1.0
+                self.prompt_tokens = 1
+                self.completion_tokens = 1
+                self.model = "fake-model"
+
+        # Reasoning analyst (assess + claims calls), keyed by message shape.
+        reason_calls = {"assess": 0}
+
+        def fake_reason(messages, config=None):
+            user = json.loads(messages[1]["content"])
+            if "valid_evidence_ids" in user:      # claims call
+                return _R({"claims": [], "rationale": "floor only"})
+            reason_calls["assess"] += 1           # assess call
+            note = f"round {reason_calls['assess']} analyst note"
+            return _R({"gaps": ["still thin"], "rationale": note, "recommended_actions": []})
+
+        # Orchestrator planner: reasoning while report stale; on the first fresh report
+        # re-query whois (loop), on the second fresh report end.
+        plan_fresh = {"n": 0}
+
+        def fake_plan(messages, config=None):
+            user = json.loads(messages[1]["content"])
+            if not user["report_fresh"]:
+                return _R({"next": "reasoning", "subgoal": None, "plan_reason": "assess"})
+            plan_fresh["n"] += 1
+            if plan_fresh["n"] == 1:
+                return _R({"next": "executor", "subgoal": {"sources": ["whois"]},
+                           "plan_reason": "re-query whois"})
+            return _R({"next": "end", "subgoal": None, "plan_reason": "done"})
+
+        monkeypatch.setattr("app.agents.reasoning.complete_json", fake_reason)
+        monkeypatch.setattr("app.agents.orchestrator.complete_json", fake_plan)
+
+        r = run_supervisor_system("example.com", store=tmp_db_store, max_iterations=5)
+
+        assert r.iterations >= 2
+        assert r.stop_reason == "llm_stop"
+        assert r.status == InvestigationStatus.uncertain   # dns/whois context-only
+
+        # The planner's executor route reached Executor for a second whois attempt (a
+        # duplicate -> skipped), proving the loop actually ran.
+        plan_logs = [l for l in r.logs if l.component == "orchestrator" and l.action == "plan"]
+        exec_plan = [l for l in plan_logs if '"route": "executor"' in l.detail]
+        assert exec_plan
+        after = [l for l in sorted(r.logs, key=lambda x: x.step) if l.step > exec_plan[0].step]
+        whois_after = [l for l in after if l.component == "whois"]
+        assert whois_after and all(l.action == "skipped" for l in whois_after)
+
+        # Only ONE report_finalized — the mid-loop reasoning round must not have saved one.
+        finalized = [l for l in r.logs if l.action == "report_finalized"]
+        assert len(finalized) == 1
+        assert r.report is not None
+
+    def test_two_vc_sources_agreeing_stops_on_first_round(
+        self, monkeypatch, tmp_db_store
+    ):
+        # L4 Plan A: 2 distinct verdict-capable sources both resolve on round 1 (no gaps),
+        # so rule-mode Reasoning's deterministic fallback decides "stop" (_rule_decision:
+        # >=2 evidence, no gaps) -> the rule planner ends on round 1 (no_further_leads),
+        # never reaching a second round (real graph, real Executor, rule-mode Reasoning +
+        # Orchestrator). The verdict is decisive (malicious) -> status completed.
+        monkeypatch.setattr("app.agents.reasoning.get_config",
+                            lambda: _reasoning_cfg(mode="rule"))
+        monkeypatch.setattr("app.agents.orchestrator.get_config",
+                            lambda: _reasoning_cfg(mode="rule"))
+
+        class _FakeAbuseIPDBMalicious:
+            def fetch(self, indicator: str, investigation_id: str) -> Evidence:
+                return Evidence(
+                    investigation_id=investigation_id, source=Source.abuseipdb,
+                    normalized={"signal": {"source_score": 0.8, "source_verdict": "malicious",
+                                            "signal_time": None, "categories": ["hacking"]}},
+                )
+
+        class _FakeVirusTotalSuspicious:
+            def fetch(self, indicator: str, investigation_id: str) -> Evidence:
+                return Evidence(
+                    investigation_id=investigation_id, source=Source.virustotal,
+                    normalized={"signal": {"source_score": 0.6, "source_verdict": "suspicious",
+                                            "signal_time": None, "categories": []}},
+                )
+
+        fake = {Source.abuseipdb: _FakeAbuseIPDBMalicious(),
+                Source.virustotal: _FakeVirusTotalSuspicious()}
+        monkeypatch.setattr("app.agents.executor.FETCHERS", fake)
+
+        class _TwoVcRegistry:
+            def plan_for(self, t: IndicatorType) -> SourcePlan:
+                return SourcePlan(indicator="", type=t,
+                                  sources=[Source.abuseipdb, Source.virustotal])
+
+            def config_for(self, source: Source) -> SourceConfig:
+                return SourceConfig(name=source.value, tier=1, supported_types=["ip"],
+                                    requires_key=False, enabled=True, timeout=5)
+
+            @property
+            def source_names(self) -> list[str]:
+                return ["abuseipdb", "virustotal"]
+
+        r = run_supervisor_system(
+            "1.2.3.4", store=tmp_db_store,
+            registry=cast(SourceRegistry, _TwoVcRegistry()),
+            max_iterations=3,
+        )
+
+        assert r.iterations == 1
+        assert r.stop_reason == "no_further_leads"
+        assert r.status == InvestigationStatus.completed

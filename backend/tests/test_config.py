@@ -148,12 +148,105 @@ def test_scoring_defaults_when_absent(tmp_path: Path) -> None:
     cfg = load_config(_write_cfg(tmp_path, _VALID_YAML))
     s = cfg.scoring
     assert s.thresholds.malicious == 0.70 and s.thresholds.suspicious == 0.40
-    assert s.benign.min_coverage == 1.0 and s.benign.min_vc_sources == 2
+    assert s.benign.min_vc_sources == 2
     assert s.confidence.k == 0.7 and s.confidence.floor == 0.2
     assert "abuseipdb" in s.source_class.verdict_capable
     assert "dns" in s.source_class.context
     assert s.source_class.benign_capable == frozenset()
     assert s.reliability("abuseipdb") == 0.8 and s.reliability("dns") == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Early-stop config (L4 T1)
+# ---------------------------------------------------------------------------
+
+
+def test_early_stop_defaults_when_absent(tmp_path: Path) -> None:
+    # _VALID_YAML has no `early_stop:` block -> typed v0 defaults still load.
+    cfg = load_config(_write_cfg(tmp_path, _VALID_YAML))
+    assert cfg.early_stop.min_agreeing == 2
+    assert cfg.early_stop.min_score == 0.5
+
+
+def test_early_stop_yaml_override(tmp_path: Path) -> None:
+    yaml_with_override = _VALID_YAML + """
+early_stop:
+  min_agreeing: 3
+  min_score: 0.65
+"""
+    cfg = load_config(_write_cfg(tmp_path, yaml_with_override))
+    assert cfg.early_stop.min_agreeing == 3
+    assert cfg.early_stop.min_score == 0.65
+
+
+# ---------------------------------------------------------------------------
+# Planner config (L4 T3)
+# ---------------------------------------------------------------------------
+
+
+def test_planner_defaults_when_absent(tmp_path: Path) -> None:
+    # _VALID_YAML has no `planner:` block -> v0 default (unbounded) still loads.
+    cfg = load_config(_write_cfg(tmp_path, _VALID_YAML))
+    assert cfg.planner.max_actions_per_round is None
+
+
+def test_planner_yaml_override(tmp_path: Path) -> None:
+    # Guards against the YAML key silently becoming a "dead config" if load_config ever
+    # stops reading it (it must round-trip through the typed loader, not just exist in YAML).
+    yaml_with_override = _VALID_YAML + """
+planner:
+  max_actions_per_round: 3
+"""
+    cfg = load_config(_write_cfg(tmp_path, yaml_with_override))
+    assert cfg.planner.max_actions_per_round == 3
+
+
+def test_planner_yaml_explicit_null_stays_unbounded(tmp_path: Path) -> None:
+    yaml_with_override = _VALID_YAML + """
+planner:
+  max_actions_per_round: null
+"""
+    cfg = load_config(_write_cfg(tmp_path, yaml_with_override))
+    assert cfg.planner.max_actions_per_round is None
+
+
+# ---------------------------------------------------------------------------
+# Pivot config (L4 T10)
+# ---------------------------------------------------------------------------
+
+
+def test_pivot_defaults_when_absent(tmp_path: Path) -> None:
+    # _VALID_YAML has no `pivot:` block -> v0 default (disabled) still loads.
+    cfg = load_config(_write_cfg(tmp_path, _VALID_YAML))
+    assert cfg.pivot.enabled is False
+    assert cfg.pivot.allowed_relations == frozenset({"same_otx_pulse", "passive_dns_recent"})
+    assert cfg.pivot.max_entities_per_attribute == 10
+    # L4 T11 defaults
+    assert cfg.pivot.max_depth == 1
+    assert cfg.pivot.max_breadth == 3
+    assert cfg.pivot.max_total == 5
+    assert cfg.pivot.exclude_shared_infra is True
+
+
+def test_pivot_yaml_override(tmp_path: Path) -> None:
+    yaml_with_override = _VALID_YAML + """
+pivot:
+  enabled: true
+  allowed_relations: [same_otx_pulse]
+  max_entities_per_attribute: 5
+  max_depth: 2
+  max_breadth: 7
+  max_total: 9
+  exclude_shared_infra: false
+"""
+    cfg = load_config(_write_cfg(tmp_path, yaml_with_override))
+    assert cfg.pivot.enabled is True
+    assert cfg.pivot.allowed_relations == frozenset({"same_otx_pulse"})
+    assert cfg.pivot.max_entities_per_attribute == 5
+    assert cfg.pivot.max_depth == 2
+    assert cfg.pivot.max_breadth == 7
+    assert cfg.pivot.max_total == 9
+    assert cfg.pivot.exclude_shared_infra is False
 
 
 def test_scoring_active_weights_renormalized_to_one(tmp_path: Path) -> None:

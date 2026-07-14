@@ -7,6 +7,7 @@ import whois
 from ipwhois import IPWhois
 
 from app.models import Evidence, Source, Verdict
+from app.osint.errors import classify_error
 
 # python-whois and ipwhois ship no type stubs; cast to Any at the call site
 # so pyright does not error on attribute access throughout this module.
@@ -33,6 +34,7 @@ class WhoisFetcher:
                 source=Source.whois,
                 verdict=Verdict.unknown,
                 error=str(exc),
+                error_kind=classify_error(exc),
             )
 
     # ------------------------------------------------------------------

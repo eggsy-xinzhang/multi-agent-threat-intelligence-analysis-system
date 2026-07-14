@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import urllib.parse
 import uuid
 
 from app.models import (
@@ -109,7 +110,19 @@ def detect_and_validate(indicator_str: str) -> IndicatorType:
         pass
     if _DOMAIN_RE.match(value):
         return IndicatorType.domain
+    if _is_http_url(value):
+        return IndicatorType.url
     raise ValueError(f"Unrecognised indicator type: {value!r}")
+
+
+def _is_http_url(value: str) -> bool:
+    """True for an http(s) URL with a host. Checked AFTER ip/domain so a bare host is a
+    domain, not a URL — only a scheme://host[/…] string is classified as `url`."""
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
 # ---------------------------------------------------------------------------

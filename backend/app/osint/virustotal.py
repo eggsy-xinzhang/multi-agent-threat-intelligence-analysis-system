@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.models import Evidence, Source
+from app.osint.errors import classify_error
 
 _API_BASE = "https://www.virustotal.com/api/v3"
 _KEY_ENV = "VIRUSTOTAL_API_KEY"
@@ -45,7 +46,11 @@ def virustotal_to_signal(raw: dict[str, Any]) -> dict[str, Any]:
     susp = int(stats.get("suspicious", 0))
     total = sum(int(v) for v in stats.values()) if stats else 0
 
-    source_score = (mal / total) if total else 0.0      # D-f
+    # D-f: suspicious engines contribute at half weight. A VT result with only
+    # suspicious detections (mal=0, susp>0) must yield a nonzero score, else the
+    # suspicious verdict below contradicts source_score=0.0 and trips the D8 signal
+    # contract (executor _validate_signal §2) — the crash seen on 4 dev cases.
+    source_score = ((mal + 0.5 * susp) / total) if total else 0.0
     if source_score >= 0.5:
         source_verdict = "malicious"
     elif mal > 0 or susp > 0:
@@ -108,6 +113,7 @@ class VirusTotalFetcher:
                 investigation_id=investigation_id,
                 source=Source.virustotal,
                 error=str(exc),
+                error_kind=classify_error(exc),
             )
 
     def _call(self, indicator: str) -> dict[str, Any]:
@@ -125,3 +131,74 @@ class VirusTotalFetcher:
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
+
+
+def fetch_resolutions(
+    indicator: str, *, limit: int = 20, timeout: int = 10
+) -> dict[str, Any] | None:
+    """L4 T10 — VT relationships endpoint (passive DNS): domains that resolved to this IP,
+    or IPs a domain resolved to. A different endpoint from the reputation one
+    VirusTotalFetcher calls. Returns None on ANY failure (missing key, timeout, HTTP
+    error) — the caller treats that as "no candidates from this source", never a hard
+    failure of the investigation.
+    """
+    key = os.getenv(_KEY_ENV, "")
+    if not key:
+        return None
+    path = f"ip_addresses/{indicator}" if _IPV4_RE.match(indicator) else f"domains/{indicator}"
+    url = f"{_API_BASE}/{path}/resolutions?limit={limit}"
+    try:
+        req = urllib.request.Request(url, headers={"x-apikey": key})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def extract_passive_dns_pivot_candidates(
+    indicator: str, *, limit: int = 20, timeout: int = 10
+) -> list[dict[str, Any]]:
+    """L4 T10 — passive_dns_recent pivot candidates from VT's resolutions relationship.
+
+    Each resolution row is a (host_name, ip_address) PAIR where one side is always the
+    origin `indicator` itself — the candidate is the OTHER side, and which side that is
+    depends on whether the origin is an IP or a domain:
+      - IP origin   -> candidate = host_name  (a domain that resolved to this IP)
+      - domain origin -> candidate = ip_address (an IP this domain resolved to)
+    Reviewer P1: the old code unconditionally preferred host_name, so for a domain
+    origin it picked up the origin domain itself (every row's host_name IS the queried
+    domain) and then dropped every candidate via the self-match check below, silently
+    returning [] for the entire domain->IP direction.
+
+    Deterministic extraction only — selectivity filtering (max_entities_per_attribute) is
+    T11's job. `group_size` prefers VT's `meta.count` (the TRUE total relationship count,
+    independent of `limit`/pagination) over `len(rows)` — reviewer P1: using the
+    page-capped row count would make T11's ">10 = noise" exclusion unreachable for VT,
+    since `limit` is itself driven by `max_entities_per_attribute` at the call site.
+    """
+    raw = fetch_resolutions(indicator, limit=limit, timeout=timeout)
+    if raw is None:
+        return []
+    rows = raw.get("data", []) or []
+    group_size = int((raw.get("meta") or {}).get("count", len(rows)))
+    is_ip_origin = bool(_IPV4_RE.match(indicator))
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        attrs = row.get("attributes", {}) or {}
+        host_name = attrs.get("host_name")
+        other_ip = attrs.get("ip_address")
+        candidate_value = host_name if is_ip_origin else other_ip
+        if not candidate_value or candidate_value == indicator:
+            continue
+        candidates.append({
+            "relation": "passive_dns_recent",
+            "candidate_value": candidate_value,
+            "candidate_type": "domain" if is_ip_origin else "ip",
+            "source": "virustotal",
+            "group_size": group_size,
+            "context": {
+                "date": _epoch_to_iso(attrs.get("date")),
+                "host_name_last_analysis_stats": attrs.get("host_name_last_analysis_stats"),
+            },
+        })
+    return candidates
