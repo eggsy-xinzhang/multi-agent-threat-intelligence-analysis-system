@@ -46,6 +46,20 @@ def test_load_config_reads_yaml_and_env(tmp_path: Path, monkeypatch: pytest.Monk
     assert cfg.logging.log_llm_metadata is True
 
 
+def test_observability_failure_mode_is_validated(tmp_path: Path) -> None:
+    cfg = load_config(_write_cfg(
+        tmp_path,
+        _VALID_YAML + "\nobservability:\n  failure_mode: strict\n",
+    ))
+    assert cfg.observability.failure_mode == "strict"
+
+    with pytest.raises(ValueError, match="observability.failure_mode"):
+        load_config(_write_cfg(
+            tmp_path,
+            _VALID_YAML + "\nobservability:\n  failure_mode: ignore\n",
+        ))
+
+
 def test_load_config_missing_key_env_gives_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_file = _write_cfg(tmp_path, _VALID_YAML)
     monkeypatch.delenv("TEST_LLM_KEY", raising=False)
@@ -208,6 +222,41 @@ planner:
 """
     cfg = load_config(_write_cfg(tmp_path, yaml_with_override))
     assert cfg.planner.max_actions_per_round is None
+
+
+def test_context_and_execution_budget_defaults_and_overrides(tmp_path: Path) -> None:
+    defaults = load_config(_write_cfg(tmp_path, _VALID_YAML))
+    assert defaults.context_policy.max_evidence_items == 96
+    assert defaults.context_policy.max_evidence_bytes == 60_000
+    assert defaults.execution_budget.max_tool_calls_per_round == 16
+    assert defaults.execution_budget.max_total_tool_calls == 256
+
+    configured = load_config(_write_cfg(tmp_path, _VALID_YAML + """
+context:
+  max_evidence_items: 12
+  max_evidence_bytes: 4096
+execution_budget:
+  max_tool_calls_per_round: 3
+  max_total_tool_calls: 9
+"""))
+    assert configured.context_policy.max_evidence_items == 12
+    assert configured.context_policy.max_evidence_bytes == 4096
+    assert configured.execution_budget.max_tool_calls_per_round == 3
+    assert configured.execution_budget.max_total_tool_calls == 9
+
+
+def test_context_and_execution_budget_reject_invalid_limits(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="max_evidence_items"):
+        load_config(_write_cfg(tmp_path, _VALID_YAML + """
+context:
+  max_evidence_items: 0
+"""))
+    with pytest.raises(ValueError, match="cannot exceed"):
+        load_config(_write_cfg(tmp_path, _VALID_YAML + """
+execution_budget:
+  max_tool_calls_per_round: 10
+  max_total_tool_calls: 2
+"""))
 
 
 # ---------------------------------------------------------------------------

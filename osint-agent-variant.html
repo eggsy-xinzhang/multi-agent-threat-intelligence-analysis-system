@@ -160,6 +160,12 @@ html, body {
   background: var(--panel-1);
   border-bottom: 1px solid var(--line-soft);
 }
+.mock-notice {
+  margin-bottom: 10px; padding: 7px 10px; border-radius: 6px;
+  border: 1px solid rgba(255,188,77,.35); background: rgba(255,188,77,.08);
+  color: var(--warn); font-family: var(--font-mono); font-size: 10px;
+  letter-spacing: .03em;
+}
 .query-row {
   display: flex; align-items: flex-end; gap: 10px; margin-bottom: 8px;
 }
@@ -653,11 +659,12 @@ html, body {
   <div class="view active" id="v-investigate">
 
     <div class="query-panel">
-      <div class="query-label">Threat Indicator</div>
+      <div class="mock-notice">STATIC VISUAL MOCK — no backend connection. Use the React app for real Alert analysis.</div>
+      <div class="query-label">Alert input preview</div>
       <div class="query-row">
         <div class="indicator-wrap">
           <input class="indicator-input" id="iocInput" type="text"
-            placeholder="Enter IP address, domain, file hash, or URL…"
+            placeholder="Enter an alert"
             oninput="handleIndicatorInput(this)"
             onkeydown="if(event.key==='Enter') startInvestigation()">
           <i class="ti ti-target indicator-icon"></i>
@@ -667,7 +674,7 @@ html, body {
         </button>
         <button class="reset-button" onclick="clearWorkspace()">Reset</button>
       </div>
-      <div class="query-note" id="iocMeta">Enter an indicator above — supports IPv4, domain, MD5/SHA1/SHA256, or URL</div>
+      <div class="query-note" id="iocMeta">This file simulates a fixed IOC workflow and does not parse or submit Alert data.</div>
     </div>
 
     <div class="investigation-body">

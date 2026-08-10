@@ -1,7 +1,16 @@
 from __future__ import annotations
 
 import json
+import uuid
+from datetime import datetime, timezone
 
+from app.agents.context import (
+    PackedContext,
+    pack_claims_context,
+    pack_reasoning_context,
+    persist_llm_context,
+    persist_llm_result,
+)
 from app.agents.log_events import grounded_claim_payload
 from app.agents.state import OrchestratorPhase, SupervisorState, _next_step
 from app.core.config import get_config
@@ -15,11 +24,13 @@ from app.reasoning import (
     scorer,
     verdict as verdict_mod,
 )
+from app.reasoning.pivot_filter import pivot_target_key
+from app.reasoning.eligibility import is_decision_usable, is_degraded_cache
 from app.storage.repository import Store
 
 # Boundary: reads state and evidence_summaries only — no network calls, no DB reads.
 
-_REASONING_ALLOWED = {"gaps", "rationale", "recommended_actions"}
+_REASONING_ALLOWED = {"gaps", "rationale", "recommended_actions", "evidence_refs"}
 _CLAIMS_ALLOWED = {"claims", "rationale"}
 
 
@@ -27,7 +38,9 @@ _CLAIMS_ALLOWED = {"claims", "rationale"}
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-def _validate_reasoning_output(data: dict) -> tuple[list[str], str, list[str]]:
+def _validate_reasoning_output(
+    data: dict, valid_evidence_ids: set[str] | None = None
+) -> tuple[list[str], str, list[str], list[str]]:
     """Allowlist validation for the analyst call: only {gaps, rationale, recommended_actions}
     accepted (L4 Plan A-2).
 
@@ -49,6 +62,7 @@ def _validate_reasoning_output(data: dict) -> tuple[list[str], str, list[str]]:
     gaps = data.get("gaps")
     rationale = data.get("rationale")
     recommended_actions = data.get("recommended_actions")
+    evidence_refs = data.get("evidence_refs")
     if not isinstance(gaps, list) or not all(isinstance(i, str) for i in gaps):
         raise ValueError("LLM reasoning output field 'gaps' must be list[str]")
     if not isinstance(rationale, str) or not rationale.strip():
@@ -59,7 +73,14 @@ def _validate_reasoning_output(data: dict) -> tuple[list[str], str, list[str]]:
         raise ValueError(
             "LLM reasoning output field 'recommended_actions' must be list[str]"
         )
-    return gaps, rationale, recommended_actions
+    if not isinstance(evidence_refs, list) or not all(
+        isinstance(ref, str) for ref in evidence_refs
+    ):
+        raise ValueError("LLM reasoning output field 'evidence_refs' must be list[str]")
+    invalid = sorted(set(evidence_refs) - (valid_evidence_ids or set()))
+    if invalid:
+        raise ValueError(f"LLM reasoning cites evidence outside its context: {invalid}")
+    return gaps, rationale, recommended_actions, list(dict.fromkeys(evidence_refs))
 
 
 def _validate_claims_output(data: dict) -> tuple[list[dict], str]:
@@ -113,20 +134,33 @@ def _rule_assess(state: SupervisorState) -> tuple[list[str], str, list[str]]:
     if evidence_count == 0:
         gaps.append("no evidence gathered")
 
+    pending_iocs = [] if indicator_type != "alert" else [
+        item for item in state["extracted_iocs"]
+        if pivot_target_key(str(item["type"]), str(item["value"]))
+        not in state["enriched_ioc_keys"]
+    ]
+    if pending_iocs:
+        gaps.append(f"{len(pending_iocs)} extracted IOC(s) not yet enriched")
+
     primary_dns = [
         s for s in summaries
         if s.get("source") == "dns" and s.get("derived_from") is None
     ]
-    if indicator_type == "domain" and any(s.get("error") for s in primary_dns):
+    has_domain_input = indicator_type == "domain" or any(
+        item.get("type") == "domain" for item in state["extracted_iocs"]
+    )
+    if has_domain_input and any(s.get("error") or is_degraded_cache(s) for s in primary_dns):
         gaps.append("DNS failed — pivot blocked")
 
     if executor_report.get("local_pivot_performed"):
         pivot_summaries = [s for s in summaries if s.get("derived_from") is not None]
-        if any(s.get("error") for s in pivot_summaries):
+        if any(s.get("error") or is_degraded_cache(s) for s in pivot_summaries):
             gaps.append("pivot IP enrichment failed")
 
     whois_summaries = [s for s in summaries if s.get("source") == "whois"]
-    if whois_summaries and any(s.get("error") for s in whois_summaries):
+    if whois_summaries and any(
+        s.get("error") or is_degraded_cache(s) for s in whois_summaries
+    ):
         gaps.append("WHOIS unavailable")
 
     rationale = (
@@ -141,15 +175,25 @@ def _rule_assess(state: SupervisorState) -> tuple[list[str], str, list[str]]:
 # LLM prompt builders
 # ---------------------------------------------------------------------------
 
-def _llm_messages(state: SupervisorState) -> list[dict[str, str]]:
+def _llm_messages(
+    state: SupervisorState,
+    packed: PackedContext | None = None,
+) -> list[dict[str, str]]:
+    context = packed or pack_reasoning_context(state)
     return [
         {
             "role": "system",
             "content": (
-                "You are a threat-intelligence analyst. Analyze ONE indicator using "
+                "You are a threat-intelligence analyst. Analyze one IOC or one complete "
+                "alert containing multiple IOCs using "
                 "ONLY the evidence in the user message. Never invent sources, results, "
                 "or facts that are absent from evidence_summaries: if a source was not "
                 "queried, you have no data from it.\n\n"
+                "`alert_context` is deterministic event framing (time, rule, severity, "
+                "event type, and non-queryable internal entities). You may use it to explain "
+                "IOC roles and the event scenario, but it is NOT OSINT evidence: do not use "
+                "it to claim reputation, do not cite it as an evidence ID, and do not propose "
+                "querying its internal entities.\n\n"
                 "HOW TO READ THE EVIDENCE\n"
                 "Each item in evidence_summaries carries a `normalized` object with "
                 "source-specific fields. Interpret them, do not just restate them:\n"
@@ -167,7 +211,9 @@ def _llm_messages(state: SupervisorState) -> list[dict[str, str]]:
                 "WHAT TO PRODUCE\n"
                 "You are the ANALYST: you interpret the evidence. You do NOT plan the next "
                 "lookup or decide whether to keep investigating — a separate planner does "
-                "that. Synthesize across sources into one coherent picture: what kind of host "
+                "that. For alert input, keep the IOCs distinct and state which evidence "
+                "belongs to which IOC while producing one alert-level assessment. "
+                "Synthesize across sources into one coherent picture: what kind of host "
                 "this is, what the adverse signal (if any) most plausibly means, and how "
                 "much to trust it. Distinguish a compromised victim node from a deliberate "
                 "attacker. Calibrate your language to signal strength — do not overclaim "
@@ -185,6 +231,8 @@ def _llm_messages(state: SupervisorState) -> list[dict[str, str]]:
                 '  "rationale":            str       — non-empty analytic narrative\n'
                 '  "recommended_actions":  list[str] — defensive/operational steps for the '
                 "analyst; [] if none warranted\n"
+                '  "evidence_refs":         list[str] — IDs from evidence_summaries that '
+                "support the assessment; [] when no evidence exists\n"
                 "Do NOT include any other key (next_actions, decision, stop_signal, "
                 "confidence, risk_score, verdict, severity, …).\n\n"
                 "Example (imitate this style and grounding; it cites only sources that "
@@ -200,40 +248,29 @@ def _llm_messages(state: SupervisorState) -> list[dict[str, str]]:
                 ' "recommended_actions": ["Monitor traffic to/from this IP for beaconing '
                 'rather than hard-blocking, given the weak signal", "If it is a known egress '
                 'for your users, notify the owner of possible compromise", "Hunt for related '
-                'Mozi/botnet indicators across the environment"]}'
+                'Mozi/botnet indicators across the environment"],\n'
+                ' "evidence_refs": ["<dns_id>", "<whois_id>", "<abuseipdb_id>"]}'
             ),
         },
         {
             "role": "user",
-            "content": json.dumps(
-                {
-                    "indicator": state["indicator"],
-                    "indicator_type": state["indicator_type"],
-                    "evidence_summaries": state["evidence_summaries"],
-                    "executor_report": state["executor_report"],
-                    "available_source_names": state.get("available_source_names", []),
-                },
-                ensure_ascii=False,
-            ),
+            "content": context.user_content(),
         },
     ]
 
 
 def _llm_claims_messages(
     state: SupervisorState,
-    summaries: list[dict],
+    packed: PackedContext | None = None,
 ) -> list[dict[str, str]]:
-    valid_ids = [
-        s["evidence_id"]
-        for s in summaries
-        if not s.get("error") and s.get("evidence_id")
-    ]
+    context = packed or pack_claims_context(state)
     return [
         {
             "role": "system",
             "content": (
                 "You are a threat-intelligence analyst writing a grounded report for "
-                "ONE indicator. Use ONLY the evidence in the user message. Never invent "
+                "one IOC or one alert containing multiple IOCs. Use ONLY the evidence in "
+                "the user message. Never invent "
                 "sources, results, or facts absent from evidence_summaries.\n\n"
                 "Every claim MUST cite at least one id from valid_evidence_ids; a claim "
                 "you cannot tie to a listed id does not belong in the output. Read the "
@@ -270,15 +307,7 @@ def _llm_claims_messages(
         },
         {
             "role": "user",
-            "content": json.dumps(
-                {
-                    "indicator": state["indicator"],
-                    "indicator_type": state["indicator_type"],
-                    "valid_evidence_ids": valid_ids,
-                    "evidence_summaries": summaries,
-                },
-                ensure_ascii=False,
-            ),
+            "content": context.user_content(),
         },
     ]
 
@@ -297,15 +326,35 @@ def make_reasoning_node(store: Store):
         scoring_cfg = cfg.scoring
         llm_mode = cfg.reasoning.mode == "llm"
         llm_response = None
+        assessment_refs: list[str] = []
+        assess_context: PackedContext | None = None
+        assessment_id = str(uuid.uuid4())
+        state["current_assessment_id"] = assessment_id
+        scored_at = datetime.now(timezone.utc)
 
         # ---- L4 Plan A-2: analyst output — gaps + rationale only (no planning/decision) ----
         if llm_mode:
             try:
-                llm_response = complete_json(_llm_messages(state), config=cfg)
-                gaps, rationale, recommended_actions = _validate_reasoning_output(
-                    llm_response.data
+                assess_context = pack_reasoning_context(state, cfg.context_policy)
+                assess_messages = _llm_messages(state, assess_context)
+                persist_llm_context(
+                    store, state, "reasoning", assess_context, assess_messages
+                )
+                llm_response = complete_json(assess_messages, config=cfg)
+                gaps, rationale, recommended_actions, assessment_refs = _validate_reasoning_output(
+                    llm_response.data, set(assess_context.evidence_ids)
+                )
+                persist_llm_result(
+                    store, state, "reasoning", assess_context,
+                    status="success", validated_output=llm_response.data,
                 )
             except (LLMCallError, LLMOutputError, ValueError) as exc:
+                if assess_context is not None:
+                    persist_llm_result(
+                        store, state, "reasoning", assess_context,
+                        status="transport_error" if isinstance(exc, LLMCallError) else "validation_error",
+                        error=str(exc),
+                    )
                 store.add_log(AgentLog(
                     investigation_id=inv_id,
                     step=_next_step(state),
@@ -320,7 +369,9 @@ def make_reasoning_node(store: Store):
 
         # ---- T3: deterministic scoring (always; never from LLM) ----
         agreement = correlation.compute_agreement(summaries, scoring_cfg)
-        risk_score, risk_factors = scorer.compute_risk_score(summaries, agreement, scoring_cfg)
+        risk_score, risk_factors = scorer.compute_risk_score(
+            summaries, agreement, scoring_cfg, now=scored_at
+        )
         confidence_val = confidence_mod.compute_confidence(summaries, agreement, scoring_cfg)
 
         # ---- T3: has_benign_support assembled from state (D5) ----
@@ -333,7 +384,7 @@ def make_reasoning_node(store: Store):
         benign_signal = any(
             s.get("source_verdict") in ("benign", "harmless") and s.get("source") in bc
             for s in summaries
-            if not s.get("error") and s.get("pivot_scope") != "strategic"
+            if is_decision_usable(s) and s.get("pivot_scope") != "strategic"
         )
         # L4 (2026-07-02): count-based benign corroboration. Dropped the old
         # source_coverage>=1.0 conjunct — that metric is unreliable (>1.0 after local pivot),
@@ -346,16 +397,51 @@ def make_reasoning_node(store: Store):
             s.get("source")
             for s in summaries
             if s.get("source") in vc
-            and not s.get("error")
+            and is_decision_usable(s)
             and s.get("pivot_scope") != "strategic"
         }
         benign_by_vc_count = len(successful_vc_sources) >= scoring_cfg.benign.min_vc_sources
         no_vc_adverse = not any(
             s.get("source_verdict") in ("malicious", "suspicious") and s.get("source") in vc
             for s in summaries
-            if not s.get("error") and s.get("pivot_scope") != "strategic"
+            if is_decision_usable(s) and s.get("pivot_scope") != "strategic"
         )
-        has_benign_support = no_vc_adverse and (benign_signal or benign_by_vc_count)
+        if state["indicator_type"] == "alert":
+            support_by_target: dict[tuple[str, str], set[str]] = {}
+            benign_targets: set[tuple[str, str]] = set()
+            for summary in summaries:
+                if not is_decision_usable(summary) or summary.get("pivot_scope") == "strategic":
+                    continue
+                key = (
+                    str(summary.get("entity_type", "")),
+                    pivot_target_key(
+                        str(summary.get("entity_type", "")),
+                        str(summary.get("entity_value", "")),
+                    ).split("|", 1)[1],
+                )
+                if summary.get("source") in vc:
+                    support_by_target.setdefault(key, set()).add(str(summary.get("source")))
+                if (
+                    summary.get("source_verdict") in ("benign", "harmless")
+                    and summary.get("source") in bc
+                ):
+                    benign_targets.add(key)
+            input_keys = {
+                (
+                    str(item["type"]),
+                    pivot_target_key(str(item["type"]), str(item["value"])).split("|", 1)[1],
+                )
+                for item in state["extracted_iocs"]
+            }
+            every_target_supported = bool(input_keys) and all(
+                key in benign_targets
+                or len(support_by_target.get(key, set()))
+                >= scoring_cfg.benign.min_vc_sources
+                for key in input_keys
+            )
+            has_benign_support = no_vc_adverse and every_target_supported
+        else:
+            has_benign_support = no_vc_adverse and (benign_signal or benign_by_vc_count)
 
         # L4 T12b (2026-07-02): an adverse verdict requires adverse support on the PRIMARY
         # indicator (derived_from is None). Local-pivot-only adverse (e.g. a domain's shared
@@ -366,7 +452,7 @@ def make_reasoning_node(store: Store):
             and s.get("source") in vc
             and s.get("derived_from") is None
             for s in summaries
-            if not s.get("error")
+            if is_decision_usable(s)
         )
 
         verdict_val, risk_level = verdict_mod.decide_verdict(
@@ -378,19 +464,57 @@ def make_reasoning_node(store: Store):
         valid_ids: set[str] = {
             s["evidence_id"]
             for s in summaries
-            if not s.get("error") and s.get("evidence_id")
+            if is_decision_usable(s)
+            and s.get("pivot_scope") != "strategic"
+            and s.get("evidence_id")
         }
         floor_claims = grounding.claim_floor(summaries)
         llm_claims_raw: list[dict] = []
         claims_rationale: str | None = None
+        claims_context: PackedContext | None = None
 
         if llm_mode:
             try:
-                claims_resp = complete_json(
-                    _llm_claims_messages(state, summaries), config=cfg
+                claims_context = pack_claims_context(state, cfg.context_policy)
+                claims_messages = _llm_claims_messages(state, claims_context)
+                persist_llm_context(
+                    store, state, "reasoning", claims_context, claims_messages
                 )
+                claims_resp = complete_json(claims_messages, config=cfg)
                 llm_claims_raw, claims_rationale = _validate_claims_output(claims_resp.data)
+                invalid_claim_refs = sorted({
+                    ref for claim in llm_claims_raw for ref in claim["evidence_refs"]
+                } - set(claims_context.evidence_ids))
+                if invalid_claim_refs:
+                    raise ValueError(
+                        f"LLM claims cite evidence outside their context: {invalid_claim_refs}"
+                    )
+                persist_llm_result(
+                    store, state, "reasoning", claims_context,
+                    status="success", validated_output=claims_resp.data,
+                )
+                if cfg.logging.log_llm_metadata:
+                    store.add_log(AgentLog(
+                        investigation_id=inv_id,
+                        step=_next_step(state),
+                        component="reasoning",
+                        action="llm_metadata",
+                        detail=json.dumps({
+                            "call_id": claims_context.call_id,
+                            "call": "claims",
+                            "model": claims_resp.model,
+                            "latency_ms": claims_resp.latency_ms,
+                            "prompt_tokens": claims_resp.prompt_tokens,
+                            "completion_tokens": claims_resp.completion_tokens,
+                        }, ensure_ascii=False),
+                    ))
             except (LLMCallError, LLMOutputError, ValueError) as exc:
+                if claims_context is not None:
+                    persist_llm_result(
+                        store, state, "reasoning", claims_context,
+                        status="transport_error" if isinstance(exc, LLMCallError) else "validation_error",
+                        error=str(exc),
+                    )
                 store.add_log(AgentLog(
                     investigation_id=inv_id,
                     step=_next_step(state),
@@ -429,13 +553,24 @@ def make_reasoning_node(store: Store):
             risk_factors, final_claims, gaps, recommended_actions, rationale,
         )
         for claim in final_claims:
+            claim_event_id = str(uuid.uuid4())
+            claim_payload = grounded_claim_payload(claim)
+            claim_payload.update({
+                "trace_schema": "trace-v2",
+                "event_id": claim_event_id,
+                "parent_event_id": state.get("last_causal_event_id"),
+                "decision_id": state.get("current_decision_id"),
+                "execution_id": state.get("last_execution_id"),
+                "assessment_id": assessment_id,
+            })
             store.add_log(AgentLog(
                 investigation_id=inv_id,
                 step=_next_step(state),
                 component="reasoning",
                 action="claim_grounded",
-                detail=json.dumps(grounded_claim_payload(claim), ensure_ascii=False),
+                detail=json.dumps(claim_payload, ensure_ascii=False),
             ))
+            state["last_causal_event_id"] = claim_event_id
 
         # ---- write state ----
         state["gaps"]             = gaps
@@ -453,6 +588,17 @@ def make_reasoning_node(store: Store):
             action="assess",
             detail=rationale,
         ))
+        if assess_context is not None and llm_response is not None:
+            store.add_log(AgentLog(
+                investigation_id=inv_id,
+                step=_next_step(state),
+                component="reasoning",
+                action="analysis_grounded",
+                detail=json.dumps({
+                    "call_id": assess_context.call_id,
+                    "evidence_refs": assessment_refs,
+                }, ensure_ascii=False, sort_keys=True),
+            ))
 
         # L4 T9 — one assessment_metrics log per round, fixed JSON schema (not free text,
         # unlike assess.detail above) so the RQ1 confidence/risk_score curve across rounds
@@ -465,6 +611,14 @@ def make_reasoning_node(store: Store):
         # literal shape here would false-positive the guard even though nothing here reads
         # LLM output — sidestep the false match rather than weakening the guard's pattern.
         metrics = dict(
+            kind="assessment_metrics",
+            trace_schema="trace-v2",
+            event_id=assessment_id,
+            parent_event_id=state.get("last_causal_event_id"),
+            decision_id=state.get("current_decision_id"),
+            execution_id=state.get("last_execution_id"),
+            assessment_id=assessment_id,
+            scored_at=scored_at.isoformat(),
             iteration=state["iteration"],
             confidence=confidence_val,
             verdict=verdict_val.value,
@@ -478,6 +632,7 @@ def make_reasoning_node(store: Store):
             action="assessment_metrics",
             detail=json.dumps(metrics, ensure_ascii=False),
         ))
+        state["last_causal_event_id"] = assessment_id
 
         if llm_mode and llm_response is not None and cfg.logging.log_llm_metadata:
             store.add_log(AgentLog(
@@ -486,6 +641,8 @@ def make_reasoning_node(store: Store):
                 component="reasoning",
                 action="llm_metadata",
                 detail=json.dumps({
+                    "call_id": assess_context.call_id if assess_context else None,
+                    "call": "assess",
                     "mode": "llm",
                     "model": llm_response.model,
                     "latency_ms": llm_response.latency_ms,

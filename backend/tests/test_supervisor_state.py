@@ -8,6 +8,7 @@ def test_make_initial_state_keys() -> None:
         "indicator", "indicator_type", "investigation_id", "max_iterations",
         "phase", "iteration", "log_step", "current_subgoal", "queried_sources",
         "pivot_done", "pivot_ip", "executor_report", "available_source_names",
+        "pivot_candidates", "pivot_plan", "strategic_pivot_history",
         "evidence_count", "prev_evidence_count", "evidence_summaries",
         "gaps", "rationale", "route", "plan_reason", "report_fresh",
         "stop_reason", "status",
@@ -30,6 +31,8 @@ def test_initial_state_values() -> None:
     assert state["available_source_names"] == []
     assert state["route"] == "executor"
     assert state["report_fresh"] is False
+    assert state["pivot_plan"] == []
+    assert state["strategic_pivot_history"] == []
 
 
 def test_next_step_is_monotonic() -> None:

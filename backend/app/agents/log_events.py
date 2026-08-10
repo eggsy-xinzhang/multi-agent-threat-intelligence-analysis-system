@@ -11,11 +11,23 @@ def source_query_started_payload(
     target: str,
     entity_type: str,
     derived_from: str | None,
+    *,
+    event_id: str,
+    parent_event_id: str | None,
+    tool_call_id: str,
+    execution_id: str,
+    decision_id: str | None,
 ) -> dict[str, Any]:
     """Compact, UI-facing event emitted immediately before a callable source fetch."""
 
     return dict(
         kind="source_query_started",
+        trace_schema="trace-v2",
+        event_id=event_id,
+        parent_event_id=parent_event_id,
+        tool_call_id=tool_call_id,
+        execution_id=execution_id,
+        decision_id=decision_id,
         source=source.value,
         target=target,
         title=_source_query_title(source),
@@ -27,15 +39,26 @@ def source_query_started_payload(
     )
 
 
-def source_observed_payload(evidence: Evidence) -> dict[str, Any]:
+def source_observed_payload(
+    evidence: Evidence, *, event_id: str, parent_event_id: str
+) -> dict[str, Any]:
     """Compact, UI-facing observation event for one persisted evidence row."""
 
     signal = evidence.normalized.get("signal")
     if not isinstance(signal, dict):
         signal = {}
+    audit = evidence.normalized.get("_audit")
+    if not isinstance(audit, dict):
+        audit = {}
 
     return dict(
         kind="source_observed",
+        trace_schema="trace-v2",
+        event_id=event_id,
+        parent_event_id=parent_event_id,
+        tool_call_id=audit.get("tool_call_id"),
+        execution_id=audit.get("execution_id"),
+        decision_id=audit.get("decision_id"),
         source=evidence.source.value,
         evidence_id=evidence.id,
         title=_source_title(evidence),

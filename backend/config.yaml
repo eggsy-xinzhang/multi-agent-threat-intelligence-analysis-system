@@ -17,6 +17,17 @@ reasoning:
 logging:
   log_llm_metadata: true
 
+observability:
+  # TruLens is an optional side-channel around the compiled LangGraph. It records runtime
+  # spans but cannot mutate SupervisorState or affect routing/scoring. Enable after running
+  # `uv sync --extra observability`; deterministic audit checks remain available either way.
+  trulens_enabled: false
+  app_name: osint-agent
+  app_version: audit-v2
+  # fail_open keeps the investigation running and records an observability_failed event.
+  # strict is intended for formal evaluation where missing TruLens spans must fail the run.
+  failure_mode: fail_open
+
 early_stop:
   # L4 T1 — sufficiency gate (Orchestrator stop condition, NOT scoring). min_score is a
   # per-source source_score floor; it is coupled to the adapter verdict-banding thresholds
@@ -31,21 +42,32 @@ planner:
   # "priority_hint 激活条件") — don't set this without reading that gate first.
   max_actions_per_round: null
 
+context:
+  # Hard deterministic limits for the evidence portion of each LLM prompt. When a limit
+  # is reached, evidence is selected fairly across input IOCs and every omission is logged.
+  max_evidence_items: 96
+  max_evidence_bytes: 60000
+
+execution_budget:
+  # Executor counts each actual source query. Skipped/disabled sources do not consume budget.
+  max_tool_calls_per_round: 16
+  max_total_tool_calls: 256
+
 pivot:
-  # L4 T10/T11 — strategic pivot, Phase 3. Ships disabled (enabled: false), same
-  # "build but don't enable" pattern as URLHaus — candidate extraction (T10) and the
-  # filter/planning harness (T11) are fully built, just never invoked by default.
+  # L4 T10–T13 — candidate extraction, deterministic filtering, and actual dispatch.
+  # Each selected target gets one enrichment-only Executor round followed by Reasoning;
+  # max_iterations, max_total, canonical target dedup, and depth=1 bound the loop.
   # allowed_relations only lists relations with a WORKING extractor (same_otx_pulse /
   # passive_dns_recent, T10); same_certificate_fingerprint (blocked: Shodan membership)
   # and same_registrant_email / same_24_subnet (not yet built) remain part of the D-b
   # decision but are not addable here until they exist.
-  enabled: false
+  enabled: true
   allowed_relations: [same_otx_pulse, passive_dns_recent]
   max_entities_per_attribute: 10  # selectivity gate: drop candidates shared by > N entities
   max_breadth: 3                 # per-round cap on surviving candidates to plan for
   max_total: 5                   # hard cap on total pivot objects for the whole investigation
-  max_depth: 1                   # documented for D-b completeness; not yet enforced (no
-                                  # recursive extraction loop exists to bound — see T11 docstring
+  max_depth: 1                   # enforced conservatively: strategic rounds cannot extract
+                                  # more candidates or perform Executor local-pivot fan-out
   exclude_shared_infra: true
 
 scoring:

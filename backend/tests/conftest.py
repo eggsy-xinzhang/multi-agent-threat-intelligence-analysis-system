@@ -85,6 +85,7 @@ def mock_fetchers(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture
 def mock_fetchers_vc(monkeypatch: pytest.MonkeyPatch):
     """Fake fetchers including AbuseIPDB (verdict-capable) with a valid D3a signal."""
+    monkeypatch.setenv("ABUSEIPDB_API_KEY", "test-key")
     fake: dict[Source, object] = {
         Source.dns: _FakeDns(),
         Source.whois: _FakeWhois(),

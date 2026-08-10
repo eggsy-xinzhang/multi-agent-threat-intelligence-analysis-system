@@ -182,6 +182,48 @@ def test_query_count_is_zero_when_result_is_none() -> None:
     assert m.query_count == 0
 
 
+def test_t13_evidence_yield_and_failed_calls_are_comparable() -> None:
+    logs = [
+        _log("otx", SourceStatus.queried.value, step=1),
+        _log("virustotal", SourceStatus.failed.value, step=2),
+        _log("orchestrator", "strategic_pivot_dispatched", step=3),
+    ]
+    evidence = [
+        _evidence(Source.otx),
+        _evidence(Source.virustotal, error="timeout"),
+    ]
+    m = compute_case_metrics(
+        _result(logs=logs, evidence=evidence), _case(), enabled_source_count=2
+    )
+    assert m.successful_evidence_count == 1
+    assert m.failed_query_count == 1
+    assert m.evidence_yield == pytest.approx(0.5)
+    assert m.strategic_pivot_count == 1
+
+
+def test_source_reliability_metrics_separate_stale_from_success() -> None:
+    live = _evidence(Source.dns)
+    live.normalized["_reliability"] = {
+        "target": "example.com", "availability": "available",
+        "from_cache": False, "cache_stale": False, "latency_ms": 12.0,
+    }
+    stale = _evidence(Source.whois)
+    stale.normalized["_reliability"] = {
+        "target": "example.com", "availability": "degraded",
+        "from_cache": True, "cache_stale": True, "latency_ms": 20.0,
+    }
+
+    metric = compute_case_metrics(
+        _result(evidence=[live, stale]), _case(), enabled_source_count=2
+    )
+
+    assert metric.successful_evidence_count == 1
+    assert metric.live_success_count == 1
+    assert metric.stale_cache_count == 1
+    assert metric.source_availability_rate == pytest.approx(0.5)
+    assert metric.mean_source_latency_ms == pytest.approx(16.0)
+
+
 # ---------------------------------------------------------------------------
 # source_coverage — distinct source names reached / enabled_source_count
 # ---------------------------------------------------------------------------

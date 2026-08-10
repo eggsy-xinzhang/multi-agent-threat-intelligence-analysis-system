@@ -2,16 +2,17 @@
 
 > 项目：Agentic AI 威胁情报分析系统（multi-agent supervisor + 本地部署 LLM）
 > 文档语言：中文（论文最终转英文）；代码与注释：英文
-> 更新：2026-06-21（架构翻新为 3-agent supervisor + 本地 LLM）
+> 更新：2026-08-06（完整 Alert 输入与多 IOC Orchestrator 规划落地）
 
 ## 文档地图（只维护这几份）
 
 - **[00_最终系统设计文档](00_最终系统设计文档.md)** — ★ 架构唯一权威，按 7 层框架，含全部设计细节。
 - **[待定决策清单](待定决策清单.md)** — 我们仍需自己定/研究的点。
+- **[Alert输入扩展落地清单](Alert输入扩展落地清单.md)** — 完整 JSON Alert → 0..N IOC → Orchestrator 多目标规划的可执行契约。
 - **[L0落地清单](L0落地清单.md)** — L0 任务拆解(T0–T7) + 指挥 Claude Code 的 prompt。
 - **本 README** — 索引 + 核心决策速查 + 开发路径。
 - `CLAUDE.md` — 给 Claude Code 的薄约束（自动加载）。
-- `backend/` — 代码目录（尚未创建；L0 开始创建）。
+- `backend/` / `frontend/` — 当前实现代码。
 
 ## 核心决策速查
 
@@ -23,13 +24,14 @@
   - 规划**自适应**（早停/定向补缺/追线索/按类型变策略），非死 pipeline。
 - **LLM：候选 Qwen / Llama 3 / Mistral**；统一经 LiteLLM 调用。开发期可先用 Qwen API；后期换本地 vLLM 只改配置。最终主模型需在 dev set 上验证后冻结，不能在 holdout 上边试边选。
 - **OSINT**：TIER1 WHOIS/DNS/AbuseIPDB/URLHaus + TIER2 VirusTotal/OTX/Shodan + Threat Feeds（不含 URLScan）。
-- **指标类型**：映射 5 类全写；IP+domain 做深，hash/URL 留桩，alert 后置。
+- **输入类型**：单 IOC 支持 IP/domain/HTTP(S) URL/hash 识别；完整 JSON Alert 已支持 Wazuh/AMiner 形态的确定性 0..N IOC 提取、路径留痕、私网/传感器元数据过滤。hash 尚无 source adapter。
 - **存储**：Context Memory（②层工作记忆，LangGraph state）+ Evidence Storage（④层 PostgreSQL/SQLite）；FAISS 后置。
 - **报告**：内容由 Reasoning 生成；导出 PDF/HTML/JSON(=STIX 2.1)+ATT&CK/TLP 为确定性工具。
 - **停止条件**：硬规则（轮数≤2–3/预算/置信阈值/无新证据/源查完）+ LLM 软信号一票；有 uncertain 终态。
 - **Critic**：当前不做，列为未来扩展（可作第 4 个 agent）。
 - **评估**：B0 单次 LLM、B1 固定 pipeline（"死规矩"反衬自适应 planner）；测试集含 pivot 样本；注意标签泄漏。
 - **模型选择**：L2b 接入 LiteLLM 后保持模型可配置；L3.5 用 dev set 比较 Qwen / Llama 3 / Mistral 的 schema 合规率、推理质量、延迟/显存、grounding，选定 final model 后再跑 L6 holdout。
+- **评估状态**：已实现 AIT-ADS 150 条字段可追溯、出现聚合且场景隔离的 **pilot/dev** 候选、严格 OSINT snapshot replay、统一盲评 artifact 和 Expert Evaluation 统计工具。harrison/wardbeck 已参与转换器检查，不再声称是独立 holdout；来源独立主 holdout、专家定标和真实评分仍待完成。完整口径见 [00 §8](00_最终系统设计文档.md#8-limitations-与-future-work非当前-mvp) 和 [`backend/eval/README.md`](../backend/eval/README.md)。
 
 ## 开发路径（定稿｜增量分层，换零件不拆机器）
 
@@ -77,19 +79,20 @@
 
 ### L4 — Adaptive Planner（RQ1 主战场）
 - **目标**：证明不是固定 pipeline。
-- **DoD**：early stop｜targeted gap filling｜pivot｜uncertain｜stop_reason｜per-iteration confidence｜前端展示决策/pivot 轨迹｜eval 可算 RQ1 指标。
+- **DoD**：early stop｜targeted gap filling｜pivot｜uncertain｜stop_reason｜per-iteration confidence｜外部来源 timeout/有界 retry/fallback/cache/source-status｜前端展示决策、pivot 与证据覆盖缺口｜eval 可算 RQ1 指标。
 - **预留/用**：decision trace、query efficiency metric、confidence curve export。
 - **不要做**：新增 Critic、大改前端结构。
 
 ### L5 — Agent Lab + 可观测 + 导出
 - **目标**：增强 demo、解释性、交付格式。
-- **DoD**：Agent Lab 按 source/tool/evidence 查看 raw/normalized/reasoning｜TruLens 接入但不干扰主流程｜JSON/STIX 导出可用｜PDF/HTML 视时间实现。
+- **已完成切片**：`audit-v2` 已验证带父子 ID 的 input→decision→execution→tool→evidence→assessment→risk/claim→output 因果链，并从冻结 run manifest + Evidence 重放 score/confidence；终态 audit append-once 持久化，API/eval/前端报告页可用；TruLens 支持 `fail_open`/`strict` 旁路模式。
+- **剩余 DoD**：Agent Lab 按 source/tool/evidence 查看 raw/normalized/reasoning｜独立人工核验 Claim 的语义支持度（机器状态仍为 `not_evaluated`）｜冻结 TruLens feedback/retention/dashboard 口径并跑正式 holdout｜JSON/STIX 导出可用｜PDF/HTML 视时间实现。
 - **预留**：exporter interface、observer interface、`/ask` 历史追问接口。
 - **不要做**：改核心 agent 架构、让可观测逻辑回喂 agent state。
 
 ### L6 — 终评与论文结果（封版层，非开发层）
 - **目标**：论文级实验结果。
-- **DoD**：holdout 100–150｜防泄漏切分｜含 pivot 样本｜B0/B1/system 全量跑完｜RQ1/RQ2/RQ3 表与图｜3–5 个 case study。
+- **DoD**：AIT-ADS pilot 用于协议和候选质量验证｜另建来源独立、标签可审计的主 holdout｜含 pivot 样本｜B0/B1/system 在冻结配置、clean worktree 与相同 OSINT snapshot 下全量跑完｜至少两名专家完成盲评｜报告五维评分、weighted kappa、ordinal alpha、效应量、Holm 校正与 scenario-cluster CI｜3–5 个 case study。
 - **不要做**：临时改算法刷结果、混用 dev 和 holdout、修改 baseline 口径。
 
 > 稳定接口：Fetcher / Planner / Executor / Reasoning / Scorer / Store / Exporter / Observer。签名先定死，后续换实现不动调用方。

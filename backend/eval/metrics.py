@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.models import InvestigationResult, InvestigationStatus, SourceStatus
+from app.observability.audit import evaluate_auditability
+from app.reasoning.eligibility import is_decision_usable, is_degraded_cache
 
 _ACTIVE = {SourceStatus.queried.value, SourceStatus.failed.value}
 _DECISIVE = {"malicious", "suspicious", "benign"}
@@ -57,6 +59,31 @@ class CaseMetrics:
     prompt_tokens: int | None = None         # summed over llm_metadata logs; None if unlogged
     completion_tokens: int | None = None     # summed over llm_metadata logs; None if unlogged
     total_tokens: int | None = None          # prompt + completion; None if neither logged
+    # T13/B1 comparison facts. "Successful evidence" means a persisted Evidence row with
+    # no fetch error; "failed query" is an actual source call logged as failed (skips are
+    # prevented calls, not failed calls). Yield is successful_evidence_count/query_count.
+    successful_evidence_count: int = 0
+    failed_query_count: int = 0
+    evidence_yield: float = 0.0
+    strategic_pivot_count: int = 0
+    # Formal end-to-end audit checks are defined for the Proposed System only. B0/B1
+    # deliberately lack the supervisor decision trace, so None means "not applicable".
+    audit_complete: bool | None = None
+    audit_score: float | None = None
+    audit_issue_count: int | None = None
+    audit_checks: dict[str, bool] = field(default_factory=dict)
+    audit_profile: str | None = None
+    audit_not_applicable: list[str] = field(default_factory=list)
+    audit_artifact: dict[str, Any] | None = None
+    split: str = "unknown"             # smoke/dev/holdout provenance for report labelling
+    source_attempt_count: int = 0
+    live_success_count: int = 0
+    fresh_cache_count: int = 0
+    stale_cache_count: int = 0
+    unavailable_attempt_count: int = 0
+    retry_recovery_count: int = 0
+    source_availability_rate: float = 0.0
+    mean_source_latency_ms: float | None = None
 
 
 def compute_case_metrics(
@@ -111,6 +138,15 @@ def compute_case_metrics(
             prompt_tokens=None,
             completion_tokens=None,
             total_tokens=None,
+            successful_evidence_count=0,
+            failed_query_count=0,
+            evidence_yield=0.0,
+            strategic_pivot_count=0,
+            audit_complete=False if runner_supports_verdict else None,
+            audit_score=0.0 if runner_supports_verdict else None,
+            audit_issue_count=1 if runner_supports_verdict else None,
+            audit_checks={},
+            split=str(case.get("split", "unknown")),
         )
 
     # L4 T8 fallout: `uncertain` is now a real, frequently-reached terminal status (a
@@ -124,6 +160,53 @@ def compute_case_metrics(
     )
 
     query_count = sum(1 for log in result.logs if log.action in _ACTIVE)
+    evidence_summaries = [
+        {"error": ev.error, "normalized": ev.normalized} for ev in result.evidence
+    ]
+    successful_evidence_count = sum(
+        1 for item in evidence_summaries if is_decision_usable(item)
+    )
+    failed_query_count = sum(
+        1 for log in result.logs if log.action == SourceStatus.failed.value
+    )
+    evidence_yield = (
+        successful_evidence_count / query_count if query_count > 0 else 0.0
+    )
+    strategic_pivot_count = sum(
+        1 for log in result.logs if log.action == "strategic_pivot_dispatched"
+    )
+    source_attempt_count = len(result.evidence)
+    live_success_count = 0
+    fresh_cache_count = 0
+    stale_cache_count = 0
+    unavailable_attempt_count = 0
+    source_latencies: list[float] = []
+    outcomes_by_key: dict[tuple[str, str], list[bool]] = {}
+    for ev, summary in zip(result.evidence, evidence_summaries, strict=True):
+        reliability = ev.normalized.get("_reliability", {})
+        reliability = reliability if isinstance(reliability, dict) else {}
+        if reliability.get("latency_ms") is not None:
+            source_latencies.append(float(reliability["latency_ms"]))
+        usable = is_decision_usable(summary)
+        if is_degraded_cache(summary):
+            stale_cache_count += 1
+        elif usable and reliability.get("from_cache"):
+            fresh_cache_count += 1
+        elif usable:
+            live_success_count += 1
+        else:
+            unavailable_attempt_count += 1
+        target = str(reliability.get("target") or "unknown")
+        outcomes_by_key.setdefault((ev.source.value, target), []).append(usable)
+    retry_recovery_count = sum(
+        1 for outcomes in outcomes_by_key.values()
+        if len(outcomes) > 1 and any(not item for item in outcomes[:-1]) and outcomes[-1]
+    )
+    answered = live_success_count + fresh_cache_count
+    source_availability_rate = answered / source_attempt_count if source_attempt_count else 0.0
+    mean_source_latency_ms = (
+        sum(source_latencies) / len(source_latencies) if source_latencies else None
+    )
 
     reached: set[str] = {log.component for log in result.logs if log.action in _ACTIVE}
     source_coverage = len(reached) / enabled_source_count if enabled_source_count > 0 else 0.0
@@ -158,6 +241,7 @@ def compute_case_metrics(
         _grounding_counts(result)
     )
     prompt_tokens, completion_tokens, total_tokens = _token_totals(result)
+    audit = evaluate_auditability(result) if runner_supports_verdict else None
 
     return CaseMetrics(
         case_id=case["id"],
@@ -184,6 +268,31 @@ def compute_case_metrics(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
+        successful_evidence_count=successful_evidence_count,
+        failed_query_count=failed_query_count,
+        evidence_yield=evidence_yield,
+        strategic_pivot_count=strategic_pivot_count,
+        audit_complete=audit.complete if audit is not None else None,
+        audit_score=audit.score if audit is not None else None,
+        audit_issue_count=len(audit.broken_links) if audit is not None else None,
+        audit_checks={
+            check.name: check.passed for check in audit.checks if check.applicable
+        }
+        if audit is not None else {},
+        audit_profile=audit.profile if audit is not None else None,
+        audit_not_applicable=[
+            check.name for check in audit.checks if not check.applicable
+        ] if audit is not None else [],
+        audit_artifact=audit.model_dump(mode="json") if audit is not None else None,
+        split=str(case.get("split", "unknown")),
+        source_attempt_count=source_attempt_count,
+        live_success_count=live_success_count,
+        fresh_cache_count=fresh_cache_count,
+        stale_cache_count=stale_cache_count,
+        unavailable_attempt_count=unavailable_attempt_count,
+        retry_recovery_count=retry_recovery_count,
+        source_availability_rate=source_availability_rate,
+        mean_source_latency_ms=mean_source_latency_ms,
     )
 
 
@@ -227,7 +336,11 @@ def _grounding_counts(
     """
     if result.report is None:
         return False, None, None, None
-    valid_ids = {ev.id for ev in result.evidence if ev.error is None}
+    valid_ids = {
+        ev.id
+        for ev in result.evidence
+        if is_decision_usable({"error": ev.error, "normalized": ev.normalized})
+    }
     invalid = 0
     empty = 0
     for claim in result.report.evidence_claims:

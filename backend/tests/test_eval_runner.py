@@ -312,6 +312,9 @@ def test_run_eval_writes_json_output(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert data["case_count"] == 2
     assert data["verdict_accuracy"] is None
     assert len(data["cases"]) == 2
+    assert len(data["outputs"]) == 2
+    assert data["outputs"][0]["report"]["schema_version"] == 1
+    assert "report_kind" not in data["outputs"][0]["report"]
 
 
 def test_run_eval_writes_csv_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -598,3 +601,17 @@ def test_system_runner_crash_on_decisive_gold_counts_as_zero_accuracy_and_zero_c
     assert summary.verdict_coverage == pytest.approx(0.0)
     assert summary.cases[0].verdict_accuracy == pytest.approx(0.0)
     assert summary.cases[0].error == "simulated crash"
+
+
+def test_formal_holdout_rejects_live_unfrozen_osint(tmp_path: Path) -> None:
+    dataset = tmp_path / "holdout.json"
+    dataset.write_text(
+        json.dumps([{
+            "id": "h-001", "indicator": "example.com", "type": "domain",
+            "split": "holdout", "label": "benign", "pivot_required": False,
+            "expected_sources": [], "notes": "",
+        }]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="requires --snapshot"):
+        run_eval(dataset, runner_name="b1", splits={"holdout"})

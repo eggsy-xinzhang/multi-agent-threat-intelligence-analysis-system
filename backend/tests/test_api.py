@@ -1,3 +1,4 @@
+import dataclasses
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.api.main import app
 from app.api.routes import get_store
+from app.core.config import ReasoningConfig, get_config
 from app.models import Evidence, Source, SourceStatus, Verdict
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore
@@ -38,6 +40,26 @@ _MOCK_FETCHERS = {
         normalized={"registrar": "Test Registrar", "country": "US"},
     ),
 }
+
+
+@pytest.fixture(autouse=True)
+def deterministic_reasoning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """API contract tests must never depend on local LLM credentials or network access."""
+    cfg = dataclasses.replace(get_config(), reasoning=ReasoningConfig(mode="rule"))
+    for module in (
+        "app.agents.graph",
+        "app.agents.executor",
+        "app.agents.orchestrator",
+        "app.agents.reasoning",
+    ):
+        monkeypatch.setattr(f"{module}.get_config", lambda cfg=cfg: cfg)
+
+    def unexpected_llm_call(*args: object, **kwargs: object) -> None:
+        raise AssertionError("API contract tests must not call LiteLLM")
+
+    monkeypatch.setattr("app.agents.orchestrator.complete_json", unexpected_llm_call)
+    monkeypatch.setattr("app.agents.reasoning.complete_json", unexpected_llm_call)
+    monkeypatch.setattr("app.agents.executor.FETCHERS", _MOCK_FETCHERS)
 
 
 @pytest.fixture
@@ -101,6 +123,44 @@ def test_post_invalid_indicator_returns_422(client: TestClient) -> None:
 
 def test_post_missing_body_returns_422(client: TestClient) -> None:
     resp = client.post("/api/v1/investigations", json={})
+    assert resp.status_code == 422
+
+
+def test_post_complete_alert_with_no_ioc_returns_auditable_uncertain_result(
+    client: TestClient,
+) -> None:
+    alert = {"agent": {"ip": "10.0.0.4"}, "message": "local authentication event"}
+    resp = client.post("/api/v1/investigations", json={"alert": alert})
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["type"] == "alert"
+    assert data["raw_alert"] == alert
+    assert data["extracted_iocs"] == []
+    assert data["status"] == "uncertain"
+    assert data["stop_reason"] == "no_actionable_ioc"
+
+
+def test_post_alert_redacts_sensitive_fields_and_returns_safe_context(
+    client: TestClient,
+) -> None:
+    alert = {
+        "rule": {"id": "9001", "description": "External connection"},
+        "dst_ip": "8.8.8.8",
+        "authorization": "Bearer do-not-persist",
+    }
+    resp = client.post("/api/v1/investigations", json={"alert": alert})
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["raw_alert"]["authorization"] == "[REDACTED]"
+    assert data["alert_context"]["rule_id"] == "9001"
+    assert data["alert_context"]["redacted_fields"] == 1
+
+
+def test_post_rejects_indicator_and_alert_together(client: TestClient) -> None:
+    resp = client.post(
+        "/api/v1/investigations",
+        json={"indicator": "8.8.8.8", "alert": {"dst_ip": "8.8.8.8"}},
+    )
     assert resp.status_code == 422
 
 
@@ -168,8 +228,34 @@ def test_get_report(client: TestClient, mock_fetchers) -> None:
     assert "verdict" in body
     assert "risk_score" in body
     assert "rationale" in body
+    assert body["source_statuses"]
+    assert {item["status"] for item in body["source_statuses"]} == {"records_found"}
+    assert "evidence_limitations" in body
 
 
 def test_get_report_not_found(client: TestClient) -> None:
     resp = client.get("/api/v1/investigations/no-such-id/report")
     assert resp.status_code == 404
+
+
+@pytest.mark.usefixtures("no_default_db")
+def test_get_formal_audit_report(client: TestClient, mock_fetchers) -> None:
+    post = client.post("/api/v1/investigations", json={"indicator": "example.com"})
+    assert post.status_code == 201
+    inv_id = post.json()["id"]
+
+    response = client.get(f"/api/v1/investigations/{inv_id}/audit")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["schema_version"] == "audit-v2"
+    assert body["complete"] is True, [
+        check for check in body["checks"] if not check["passed"]
+    ]
+    assert body["score"] == 1.0
+    assert body["broken_links"] == []
+
+
+def test_get_formal_audit_report_not_found(client: TestClient) -> None:
+    response = client.get("/api/v1/investigations/no-such-id/audit")
+    assert response.status_code == 404

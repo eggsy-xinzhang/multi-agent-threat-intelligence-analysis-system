@@ -36,3 +36,10 @@ test('AppShell theme uses dark operational dashboard tokens', () => {
     assert.match(cssSource, new RegExp(token), `missing ${token}`)
   }
 })
+
+test('complete Alert is the default real input and supports JSON file import', () => {
+  assert.match(appSource, /useState<InputMode>\('alert'\)/)
+  assert.match(appSource, /placeholder="Enter an alert"/)
+  assert.match(appSource, /accept="\.json,application\/json"/)
+  assert.match(appSource, /Enter an IP, domain, URL, or file hash/)
+})

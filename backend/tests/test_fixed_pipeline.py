@@ -12,7 +12,8 @@ from typing import Any
 
 import pytest
 
-from app.models import Evidence, IndicatorType, InvestigationStatus, Source, SourceStatus, Verdict
+from app.models import Evidence, InvestigationStatus, Source, SourceStatus, Verdict
+from app.osint.reliability import strict_replay
 from app.service import investigate, run_fixed_pipeline
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore
@@ -196,8 +197,8 @@ def test_no_pivot_when_dns_fails(
     assert all(e.derived_from is None for e in result.evidence)
     # DNS evidence has error
     dns_evs = _evidence_for(result, Source.dns)
-    assert len(dns_evs) == 1
-    assert dns_evs[0].error is not None
+    assert len(dns_evs) == 2
+    assert all(item.error is not None for item in dns_evs)
 
 
 def test_dns_failure_logs_as_failed_not_queried(
@@ -207,8 +208,11 @@ def test_dns_failure_logs_as_failed_not_queried(
     result = run_fixed_pipeline("example.com", store=store)
 
     dns_logs = [log for log in result.logs if log.component == "dns"]
-    assert len(dns_logs) == 1
-    assert dns_logs[0].action == SourceStatus.failed.value
+    assert [log.action for log in dns_logs] == [
+        SourceStatus.failed.value,
+        "source_retry",
+        SourceStatus.failed.value,
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -223,8 +227,8 @@ def test_failing_whois_does_not_crash_pipeline(
     result = run_fixed_pipeline("example.com", store=store)
 
     assert result.status == InvestigationStatus.completed
-    # 4 evidence entries despite whois failures (2 whois with error, 2 dns ok)
-    assert len(result.evidence) == 4
+    # Both domain/IP WHOIS attempts retry once; DNS remains successful for both targets.
+    assert len(result.evidence) == 6
     whois_evs = _evidence_for(result, Source.whois)
     assert all(ev.error is not None for ev in whois_evs)
 
@@ -242,3 +246,33 @@ def test_investigate_wrapper_returns_same_structure(
 
     assert result.status == InvestigationStatus.completed
     assert len(result.evidence) == 4  # identical behaviour to run_fixed_pipeline
+
+
+def test_strict_replay_uses_cache_without_live_fetch(
+    store: SqliteStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cached = Evidence(
+        investigation_id="snapshot-builder",
+        source=Source.dns,
+        normalized={"a_records": [], "ptr": None, "resolves": False},
+    )
+    store.save_cached_response(
+        Source.dns,
+        "example.com",
+        cached,
+        ttl_seconds=3600,
+        request_version="dns-a-ptr-v1",
+    )
+
+    class _MustNotRun:
+        def fetch(self, indicator: str, inv_id: str) -> Evidence:
+            raise AssertionError("strict replay attempted a live fetch")
+
+    monkeypatch.setattr("app.service.FETCHERS", {Source.dns: _MustNotRun()})
+    with strict_replay():
+        result = run_fixed_pipeline("example.com", store=store)
+
+    dns = _evidence_for(result, Source.dns)
+    assert len(dns) == 1
+    assert dns[0].error is None
+    assert dns[0].normalized["_reliability"]["from_cache"] is True

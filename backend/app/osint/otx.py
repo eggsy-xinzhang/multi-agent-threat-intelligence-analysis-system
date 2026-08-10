@@ -22,6 +22,7 @@ from typing import Any
 
 from app.models import Evidence, Source
 from app.osint.errors import classify_error
+from app.osint.transport import transport_timeout
 
 _API_BASE = "https://otx.alienvault.com/api/v1/indicators"
 _PULSE_DETAIL_BASE = "https://otx.alienvault.com/api/v1/pulses"
@@ -110,7 +111,35 @@ class OTXFetcher:
                 investigation_id=investigation_id,
                 source=Source.otx,
                 raw_data=raw,
-                normalized={"signal": sig, **ctx},
+                normalized={
+                    "signal": sig,
+                    **ctx,
+                    "record_status": (
+                        "records_found" if ctx.get("pulse_count", 0) > 0 else "no_records"
+                    ),
+                },
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return Evidence(
+                    investigation_id=investigation_id,
+                    source=Source.otx,
+                    raw_data={"query": indicator, "http_status": 404},
+                    normalized={
+                        "signal": {
+                            "source_score": 0.0,
+                            "source_verdict": "unknown",
+                            "signal_time": None,
+                            "categories": [],
+                        },
+                        "record_status": "no_records",
+                    },
+                )
+            return Evidence(
+                investigation_id=investigation_id,
+                source=Source.otx,
+                error=str(exc),
+                error_kind=classify_error(exc),
             )
         except Exception as exc:
             return Evidence(
@@ -133,7 +162,7 @@ class OTXFetcher:
         req = urllib.request.Request(
             f"{_API_BASE}/{section}", headers={"X-OTX-API-KEY": key}
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=transport_timeout(15)) as resp:
             return json.loads(resp.read().decode())
 
 
@@ -181,6 +210,7 @@ def extract_pulse_pivot_candidates(
     *,
     fetch_timeout: int = 10,
     max_candidates_per_pulse: int = 20,
+    max_pulses: int | None = None,
 ) -> list[dict[str, Any]]:
     """L4 T10 — same_otx_pulse pivot candidates: for each pulse this indicator belongs to
     (from the already-fetched general response), fetch the pulse's full indicator list and
@@ -193,7 +223,10 @@ def extract_pulse_pivot_candidates(
     """
     candidates: list[dict[str, Any]] = []
     pulses = (general_raw.get("pulse_info") or {}).get("pulses", []) or []
-    for pulse in pulses:
+    eligible_pulses = [pulse for pulse in pulses if pulse.get("id")]
+    if max_pulses is not None:
+        eligible_pulses = eligible_pulses[:max(max_pulses, 0)]
+    for pulse in eligible_pulses:
         pulse_id = pulse.get("id")
         if not pulse_id:
             continue

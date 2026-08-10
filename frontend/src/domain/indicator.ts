@@ -61,7 +61,13 @@ export function describeIndicatorInput(value: string): IndicatorInputState {
   }
 
   if (HASH_PATTERN.test(normalized)) {
-    return unconfirmedState(normalized, 'hash', 'Hash 当前未 confirmed，将由后端校验并返回结果。')
+    return {
+      value: normalized,
+      kind: 'hash',
+      tone: 'confirmed',
+      canSubmit: true,
+      message: 'Hash 格式已支持；若当前 source registry 无对应来源，结果会明确标为不确定。',
+    }
   }
 
   if (normalized.toLowerCase().startsWith('alert:')) {

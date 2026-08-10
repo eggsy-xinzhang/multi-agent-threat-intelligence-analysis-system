@@ -3,6 +3,33 @@ from __future__ import annotations
 from typing import Any
 
 
+def reliability_metadata(summary: dict[str, Any]) -> dict[str, Any]:
+    """Return the deterministic reliability envelope carried by a summary."""
+    direct = summary.get("reliability")
+    if isinstance(direct, dict):
+        return direct
+    normalized = summary.get("normalized")
+    if not isinstance(normalized, dict):
+        return {}
+    value = normalized.get("_reliability")
+    return value if isinstance(value, dict) else {}
+
+
+def is_degraded_cache(summary: dict[str, Any]) -> bool:
+    """True when the evidence exists only because a failed live lookup used stale cache."""
+    reliability = reliability_metadata(summary)
+    return bool(reliability.get("cache_stale")) or reliability.get("availability") == "degraded"
+
+
+def is_decision_usable(summary: dict[str, Any]) -> bool:
+    """Whether evidence may affect score, confidence, benign gates, or early stop.
+
+    Stale cache remains available to the analyst as explicitly-limited context, but it
+    cannot drive a verdict as if the external source had answered live.
+    """
+    return not summary.get("error") and not is_degraded_cache(summary)
+
+
 def counts_toward_vc(summary: dict[str, Any], verdict_capable: frozenset[str]) -> bool:
     """Shared eligibility predicate (L4 T1/T12): is this evidence summary eligible to count
     toward verdict-capable signal aggregation?
@@ -23,6 +50,6 @@ def counts_toward_vc(summary: dict[str, Any], verdict_capable: frozenset[str]) -
     """
     return (
         summary.get("source") in verdict_capable
-        and not summary.get("error")
+        and is_decision_usable(summary)
         and summary.get("pivot_scope") != "strategic"
     )

@@ -55,7 +55,7 @@ def test_domain_whois_returns_normalized_evidence() -> None:
     with patch("app.osint.whois.whois.whois", return_value=_domain_mock()) as mock_w:
         ev = fetcher.fetch("example.com", INV_ID)
 
-    mock_w.assert_called_once_with("example.com")
+    mock_w.assert_called_once_with("example.com", timeout=10)
     assert ev.source == Source.whois
     assert ev.verdict == Verdict.unknown
     assert ev.error is None
@@ -114,8 +114,10 @@ def test_ip_whois_returns_normalized_evidence() -> None:
     with patch("app.osint.whois.IPWhois", return_value=mock_instance) as mock_cls:
         ev = fetcher.fetch("93.184.216.34", INV_ID)
 
-    mock_cls.assert_called_once_with("93.184.216.34")
-    mock_instance.lookup_rdap.assert_called_once_with(depth=1)
+    mock_cls.assert_called_once_with("93.184.216.34", timeout=5)
+    mock_instance.lookup_rdap.assert_called_once_with(
+        depth=1, retry_count=0, rate_limit_timeout=5
+    )
     assert ev.source == Source.whois
     assert ev.verdict == Verdict.unknown
     assert ev.error is None

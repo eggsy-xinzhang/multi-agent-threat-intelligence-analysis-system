@@ -23,6 +23,7 @@ from typing import Any
 
 from app.models import Evidence, Source
 from app.osint.errors import classify_error
+from app.osint.transport import transport_timeout
 
 _API_BASE = "https://www.virustotal.com/api/v3"
 _KEY_ENV = "VIRUSTOTAL_API_KEY"
@@ -106,7 +107,29 @@ class VirusTotalFetcher:
                 investigation_id=investigation_id,
                 source=Source.virustotal,
                 raw_data=raw,
-                normalized={"signal": sig, **ctx},
+                normalized={"signal": sig, **ctx, "record_status": "records_found"},
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return Evidence(
+                    investigation_id=investigation_id,
+                    source=Source.virustotal,
+                    raw_data={"query": indicator, "http_status": 404},
+                    normalized={
+                        "signal": {
+                            "source_score": 0.0,
+                            "source_verdict": "unknown",
+                            "signal_time": None,
+                            "categories": [],
+                        },
+                        "record_status": "no_records",
+                    },
+                )
+            return Evidence(
+                investigation_id=investigation_id,
+                source=Source.virustotal,
+                error=str(exc),
+                error_kind=classify_error(exc),
             )
         except Exception as exc:
             return Evidence(
@@ -129,7 +152,7 @@ class VirusTotalFetcher:
         req = urllib.request.Request(
             f"{_API_BASE}/{path}", headers={"x-apikey": key, "Accept": "application/json"}
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=transport_timeout(15)) as resp:
             return json.loads(resp.read().decode())
 
 

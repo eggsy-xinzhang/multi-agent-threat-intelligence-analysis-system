@@ -1,9 +1,11 @@
 import type {
   ApiErrorBody,
+  AuditReport,
   FastApiValidationErrorItem,
   HealthResponse,
   InvestigationResult,
   InvestigateRequest,
+  JsonObject,
   ReportContent,
 } from '../types'
 
@@ -51,9 +53,10 @@ export function normalizeApiErrorMessage(body: unknown, status: number): string 
 }
 
 export async function createInvestigation(
-  indicator: string,
+  input: string | JsonObject,
 ): Promise<InvestigationResult> {
-  const body: InvestigateRequest = { indicator }
+  const body: InvestigateRequest =
+    typeof input === 'string' ? { indicator: input } : { alert: input }
 
   return requestJson<InvestigationResult>(INVESTIGATIONS_ENDPOINT, {
     method: 'POST',
@@ -73,6 +76,12 @@ export async function getInvestigation(id: string): Promise<InvestigationResult>
 export async function getReport(id: string): Promise<ReportContent> {
   return requestJson<ReportContent>(
     `${INVESTIGATIONS_ENDPOINT}/${encodeURIComponent(id)}/report`,
+  )
+}
+
+export async function getAuditReport(id: string): Promise<AuditReport> {
+  return requestJson<AuditReport>(
+    `${INVESTIGATIONS_ENDPOINT}/${encodeURIComponent(id)}/audit`,
   )
 }
 

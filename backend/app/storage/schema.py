@@ -29,6 +29,18 @@ class InvestigationRow(Base):
     risk_level: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
+class InvestigationInputRow(Base):
+    """Auditable raw alert plus the deterministic IOC extraction result."""
+
+    __tablename__ = "investigation_inputs"
+
+    investigation_id: Mapped[str] = mapped_column(
+        String, ForeignKey("investigations.id"), primary_key=True
+    )
+    raw_alert: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    extracted_iocs: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+
+
 class EvidenceRow(Base):
     __tablename__ = "evidence"
 
@@ -76,3 +88,37 @@ class ReportRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
     # Full serialized ReportContent JSON — the authoritative source of truth (D9).
     content: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class AuditReportRow(Base):
+    """Append-once formal audit result for the terminal investigation snapshot."""
+
+    __tablename__ = "audit_reports"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    investigation_id: Mapped[str] = mapped_column(
+        String, ForeignKey("investigations.id"), unique=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    schema_version: Mapped[str] = mapped_column(String)
+    content_hash: Mapped[str] = mapped_column(String)
+    content: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class SourceCacheRow(Base):
+    """Cross-investigation cache for successful source responses.
+
+    This is deliberately separate from ``evidence``: evidence remains an immutable audit
+    record for one investigation, while this table is replaceable harness state.
+    """
+
+    __tablename__ = "source_cache"
+
+    cache_key: Mapped[str] = mapped_column(String, primary_key=True)
+    source: Mapped[str] = mapped_column(String, index=True)
+    target: Mapped[str] = mapped_column(Text)
+    raw_data: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    normalized: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    verdict: Mapped[str] = mapped_column(String)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)

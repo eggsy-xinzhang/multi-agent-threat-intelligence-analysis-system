@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ChangeEvent } from 'react'
 import './App.css'
-import { createInvestigation } from './api/investigations'
+import { createInvestigation, getAuditReport } from './api/investigations'
 import { adaptInvestigationResult } from './adapters/investigation'
 import { buildEvidenceChainRows } from './domain/evidenceChain'
+import { describeAlertInput } from './domain/alert'
 import { describeIndicatorInput } from './domain/indicator'
 import { describeInvestigationState } from './domain/investigationState'
 import { buildRiskFactorEvidenceRows } from './domain/riskBreakdown'
@@ -20,6 +21,7 @@ import {
 } from './domain/sourceInspector'
 import type {
   AgentLogEntry,
+  AuditReport,
   Claim,
   EvidenceItem,
   FactorScore,
@@ -29,16 +31,25 @@ import type {
 } from './types'
 
 type AppTab = 'investigate' | 'agent-lab'
+type InputMode = 'indicator' | 'alert'
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('investigate')
   const [indicator, setIndicator] = useState('')
+  const [alertJson, setAlertJson] = useState('')
+  const [inputMode, setInputMode] = useState<InputMode>('alert')
   const [loading, setLoading] = useState(false)
   const [investigation, setInvestigation] = useState<Investigation | null>(null)
+  const [auditReport, setAuditReport] = useState<AuditReport | null>(null)
+  const [auditError, setAuditError] = useState<string | null>(null)
   const [selectedSourceId, setSelectedSourceId] = useState<Source | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const inputState = useMemo(() => describeIndicatorInput(indicator), [indicator])
+  const alertInputState = useMemo(() => describeAlertInput(alertJson), [alertJson])
+  const canSubmit = inputMode === 'indicator'
+    ? inputState.canSubmit
+    : alertInputState.canSubmit
   const selectedSource = useMemo(
     () =>
       investigation?.sourceGroups.find(group => group.source === selectedSourceId)
@@ -48,17 +59,26 @@ export default function App() {
   )
 
   async function handleRun() {
-    if (!inputState.canSubmit || loading) return
+    if (!canSubmit || loading) return
 
     setLoading(true)
     setError(null)
     setInvestigation(null)
+    setAuditReport(null)
+    setAuditError(null)
 
     try {
-      const result = await createInvestigation(inputState.value)
+      const result = await createInvestigation(
+        inputMode === 'indicator' ? inputState.value : alertInputState.alert!,
+      )
       const adapted = adaptInvestigationResult(result)
       setInvestigation(adapted)
       setSelectedSourceId(adapted.sourceGroups[0]?.source ?? null)
+      try {
+        setAuditReport(await getAuditReport(result.id))
+      } catch (auditErr) {
+        setAuditError(auditErr instanceof Error ? auditErr.message : String(auditErr))
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -66,9 +86,25 @@ export default function App() {
     }
   }
 
+  async function handleAlertFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    setError(null)
+    try {
+      setAlertJson(await file.text())
+    } catch {
+      setError('无法读取所选 Alert 文件')
+    } finally {
+      event.target.value = ''
+    }
+  }
+
   function handleReset() {
     setIndicator('')
+    setAlertJson('')
     setInvestigation(null)
+    setAuditReport(null)
+    setAuditError(null)
     setSelectedSourceId(null)
     setError(null)
   }
@@ -79,25 +115,65 @@ export default function App() {
 
       <section className="ioc-input-band" aria-label="IOC investigation controls">
         <div className="ioc-field">
-          <label htmlFor="indicator-input">威胁指标</label>
-          <input
-            id="indicator-input"
-            value={indicator}
-            onChange={event => setIndicator(event.target.value)}
-            onKeyDown={event => {
-              if (event.key === 'Enter') void handleRun()
-            }}
-            placeholder="输入 IP 地址、域名、文件哈希值或 URL..."
-            disabled={loading}
-          />
-          <p className={`input-hint ${inputState.tone}`}>{inputState.message}</p>
+          <div className="input-mode-switch" aria-label="Threat input type">
+            <button
+              type="button"
+              className={inputMode === 'indicator' ? 'active' : ''}
+              onClick={() => setInputMode('indicator')}
+              disabled={loading}
+            >单个 IOC</button>
+            <button
+              type="button"
+              className={inputMode === 'alert' ? 'active' : ''}
+              onClick={() => setInputMode('alert')}
+              disabled={loading}
+            >完整 Alert</button>
+          </div>
+          {inputMode === 'indicator' ? (
+            <>
+              <label htmlFor="indicator-input">威胁指标</label>
+              <input
+                id="indicator-input"
+                value={indicator}
+                onChange={event => setIndicator(event.target.value)}
+                onKeyDown={event => {
+                  if (event.key === 'Enter') void handleRun()
+                }}
+                placeholder="Enter an IP, domain, URL, or file hash"
+                disabled={loading}
+              />
+              <p className={`input-hint ${inputState.tone}`}>{inputState.message}</p>
+            </>
+          ) : (
+            <>
+              <label htmlFor="alert-input">完整 JSON Alert</label>
+              <textarea
+                id="alert-input"
+                value={alertJson}
+                onChange={event => setAlertJson(event.target.value)}
+                placeholder="Enter an alert"
+                disabled={loading}
+                rows={6}
+              />
+              <label className="alert-file-picker">
+                从文件导入 JSON Alert
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={event => void handleAlertFile(event)}
+                  disabled={loading}
+                />
+              </label>
+              <p className={`input-hint ${alertInputState.tone}`}>{alertInputState.message}</p>
+            </>
+          )}
         </div>
         <div className="run-controls">
           <button
             className="primary-action"
             type="button"
             onClick={() => void handleRun()}
-            disabled={loading || !inputState.canSubmit}
+            disabled={loading || !canSubmit}
           >
             <span aria-hidden="true">▷</span>
             {loading ? '运行中' : '运行调查'}
@@ -112,7 +188,13 @@ export default function App() {
         <AgentLogPanel logs={investigation?.agentLogs ?? []} loading={loading} error={error} />
 
         {activeTab === 'investigate' ? (
-          <InvestigationWorkspace investigation={investigation} loading={loading} error={error} />
+          <InvestigationWorkspace
+            investigation={investigation}
+            auditReport={auditReport}
+            auditError={auditError}
+            loading={loading}
+            error={error}
+          />
         ) : (
           <AgentLab
             investigation={investigation}
@@ -230,10 +312,14 @@ function LogRow({ log }: { log: AgentLogEntry }) {
 
 function InvestigationWorkspace({
   investigation,
+  auditReport,
+  auditError,
   loading,
   error,
 }: {
   investigation: Investigation | null
+  auditReport: AuditReport | null
+  auditError: string | null
   loading: boolean
   error: string | null
 }) {
@@ -243,7 +329,11 @@ function InvestigationWorkspace({
       <div className="report-scroll">
         <StatusBanner investigation={investigation} loading={loading} error={error} />
         <RiskSummary investigation={investigation} loading={loading} error={error} />
-        <ReportPanel investigation={investigation} />
+        <ReportPanel
+          investigation={investigation}
+          auditReport={auditReport}
+          auditError={auditError}
+        />
       </div>
     </section>
   )
@@ -265,6 +355,34 @@ function StatusBanner({
       <span>{state.kind}</span>
       <strong>{state.title}</strong>
       <p>{state.body}</p>
+      {investigation?.indicatorType === 'alert' && (
+        <div className="alert-ioc-summary" aria-label="Extracted alert IOCs">
+          <b>提取到 {investigation.extractedIocs.length} 个 IOC</b>
+          {investigation.extractedIocs.map(ioc => (
+            <code key={`${ioc.type}:${ioc.value}`}>
+              {ioc.type}: {ioc.value}
+              {ioc.roles.length > 0 ? ` · ${ioc.roles.join('/')}` : ''}
+            </code>
+          ))}
+          {investigation.alertContext && (
+            <small>
+              {[
+                investigation.alertContext.rule_name,
+                investigation.alertContext.severity
+                  ? `severity ${investigation.alertContext.severity}`
+                  : null,
+                investigation.alertContext.timestamp,
+                investigation.alertContext.internal_entities.length > 0
+                  ? `${investigation.alertContext.internal_entities.length} 个内部实体未送往公网查询`
+                  : null,
+                investigation.alertContext.redacted_fields > 0
+                  ? `${investigation.alertContext.redacted_fields} 个敏感字段已脱敏`
+                  : null,
+              ].filter(Boolean).join(' · ')}
+            </small>
+          )}
+        </div>
+      )}
     </section>
   )
 }
@@ -369,7 +487,15 @@ function investigationStatusLabel(status: string): string {
   return labels[status] ?? status
 }
 
-function ReportPanel({ investigation }: { investigation: Investigation | null }) {
+function ReportPanel({
+  investigation,
+  auditReport,
+  auditError,
+}: {
+  investigation: Investigation | null
+  auditReport: AuditReport | null
+  auditError: string | null
+}) {
   const report = investigation?.report
 
   return (
@@ -378,6 +504,7 @@ function ReportPanel({ investigation }: { investigation: Investigation | null })
         <span>调查报告</span>
         <span>{report ? '后端生成' : '暂无报告'}</span>
       </div>
+      {investigation && <AuditSummary report={auditReport} error={auditError} />}
       {!report ? (
         <div className="empty-report">报告字段为空时展示该状态，不补写模板假结论。</div>
       ) : (
@@ -392,9 +519,67 @@ function ReportPanel({ investigation }: { investigation: Investigation | null })
             items={report.recommended_actions}
           />
           <InfoList className="gaps-list" title="Gaps" items={report.gaps} />
+          <InfoList
+            className="limitations-list"
+            title="Evidence Limitations"
+            items={report.evidence_limitations ?? []}
+          />
+          <InfoList
+            className="source-reliability-list"
+            title="Source Reliability"
+            items={(report.source_statuses ?? []).map(status =>
+              `${status.source} · ${status.target} · ${status.status}`
+              + (status.from_cache ? status.cache_stale ? ' · stale cache' : ' · cache' : '')
+            )}
+          />
         </div>
       )}
     </section>
+  )
+}
+
+function AuditSummary({
+  report,
+  error,
+}: {
+  report: AuditReport | null
+  error: string | null
+}) {
+  if (error) {
+    return (
+      <article className="info-block audit-summary audit-unavailable">
+        <span>Formal Audit</span>
+        <p>审计结果暂不可用：{error}</p>
+      </article>
+    )
+  }
+  if (!report) {
+    return (
+      <article className="info-block audit-summary">
+        <span>Formal Audit</span>
+        <p>等待持久化审计结果。</p>
+      </article>
+    )
+  }
+
+  return (
+    <article className={`info-block audit-summary ${report.complete ? 'complete' : 'broken'}`}>
+      <span>Formal Audit · {report.schema_version}</span>
+      <p>
+        {report.complete ? '链路完整' : '发现断链'} · profile {report.profile} ·
+        score {formatPercent(report.score)}
+      </p>
+      <ul>
+        {report.checks.map(check => (
+          <li key={check.name} className={check.applicable ? check.passed ? 'passed' : 'failed' : 'na'}>
+            <strong>{check.name}</strong>
+            <span>{check.applicable ? check.passed ? '通过' : '失败' : 'N/A'}</span>
+            <small>{check.detail}</small>
+          </li>
+        ))}
+      </ul>
+      <small>语义接地：{report.semantic_grounding_status}</small>
+    </article>
   )
 }
 

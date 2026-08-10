@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 import re
 import urllib.parse
 import uuid
@@ -14,7 +13,13 @@ from app.models import (
     Source,
     SourceStatus,
 )
+from app.input.parser import detect_and_validate as _detect_and_validate
 from app.osint.dispatch import FETCHERS
+from app.osint.reliability import (
+    execute_source_query,
+    reliability_of,
+    strict_replay_enabled,
+)
 from app.osint.registry import SourceRegistry
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore, Store
@@ -100,19 +105,7 @@ def investigate(indicator_str: str, store: Store | None = None) -> Investigation
 
 def detect_and_validate(indicator_str: str) -> IndicatorType:
     """Return the indicator type, or raise ValueError if unrecognised."""
-    value = indicator_str.strip()
-    if not value:
-        raise ValueError("Indicator must not be empty")
-    try:
-        ipaddress.ip_address(value)
-        return IndicatorType.ip
-    except ValueError:
-        pass
-    if _DOMAIN_RE.match(value):
-        return IndicatorType.domain
-    if _is_http_url(value):
-        return IndicatorType.url
-    raise ValueError(f"Unrecognised indicator type: {value!r}")
+    return _detect_and_validate(indicator_str)
 
 
 def _is_http_url(value: str) -> bool:
@@ -172,7 +165,7 @@ def _run_or_skip(
         ))
         return
 
-    if cfg.requires_key:
+    if cfg.requires_key and not cfg.key_available() and not strict_replay_enabled():
         store.add_log(AgentLog(
             investigation_id=inv_id,
             step=step,
@@ -193,24 +186,90 @@ def _run_or_skip(
         return
 
     queried.add(key)
-    evidence = FETCHERS[source].fetch(value, inv_id)
+    # Transport reliability policy is fixed and shared across experiment runners; it does
+    # not add planning or dynamic source selection to B1.
+    max_attempts = 2
+    evidence: Evidence | None = None
+    for attempt_number in range(1, max_attempts + 1):
+        evidence = execute_source_query(
+            FETCHERS[source], source, value, inv_id, cfg, store,
+            attempt_number=attempt_number, cache_target=_normalize_cache_target(value),
+        )
+        reliability = reliability_of(evidence)
+        live_error_kind = evidence.error_kind or reliability.get("error_kind")
+        unavailable = evidence.error is not None or reliability.get("availability") == "degraded"
+        retryable = live_error_kind in {"timeout", "transient_network", "unknown"}
+        if not unavailable or not retryable or attempt_number == max_attempts:
+            break
+        evidence.derived_from = derived_from
+        store.add_evidence(evidence)
+        store.add_log(AgentLog(
+            investigation_id=inv_id,
+            step=step,
+            component=source.value,
+            action=SourceStatus.failed.value,
+            detail=(
+                f"{source.value} live lookup failed for {value!r}; "
+                f"retrying after {live_error_kind}"
+            ),
+        ))
+        store.add_log(AgentLog(
+            investigation_id=inv_id,
+            step=step,
+            component=source.value,
+            action="source_retry",
+            detail=f"retrying {source.value} for {value!r} after {live_error_kind}",
+        ))
+
+    if evidence is None:  # range above is intentionally non-empty; keep type contract loud.
+        raise RuntimeError("fixed pipeline did not execute a source attempt")
+
     evidence.derived_from = derived_from
     store.add_evidence(evidence)
 
-    action = SourceStatus.failed.value if evidence.error else SourceStatus.queried.value
+    reliability = reliability_of(evidence)
+    if reliability.get("from_cache"):
+        store.add_log(AgentLog(
+            investigation_id=inv_id,
+            step=step,
+            component=source.value,
+            action="cache_fallback" if reliability.get("cache_stale") else "cache_hit",
+            detail=f"{source.value} cache used for {value!r}",
+        ))
+
+    action = (
+        SourceStatus.failed.value
+        if evidence.error or reliability.get("availability") == "degraded"
+        else SourceStatus.queried.value
+    )
     store.add_log(AgentLog(
         investigation_id=inv_id,
         step=step,
         component=source.value,
         action=action,
-        detail=f"{source.value} {'error' if evidence.error else 'ok'}: {value!r}",
+        detail=f"{source.value} {'error' if action == SourceStatus.failed.value else 'ok'}: {value!r}",
     ))
+
+
+def _normalize_cache_target(value: str) -> str:
+    normalized = value.strip()
+    if "://" not in normalized:
+        return normalized.rstrip(".").lower()
+    parsed = urllib.parse.urlsplit(normalized)
+    return urllib.parse.urlunsplit(
+        parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower())
+    )
 
 
 def _extract_pivot_ip(evidences: list[Evidence]) -> str | None:
     """Return the first resolved IP from DNS A-record evidence, or None."""
     for ev in evidences:
-        if ev.source == Source.dns and ev.error is None:
+        reliability = reliability_of(ev)
+        if (
+            ev.source == Source.dns
+            and ev.error is None
+            and reliability.get("availability") != "degraded"
+        ):
             a_records = ev.normalized.get("a_records")
             if isinstance(a_records, list) and a_records:
                 return str(a_records[0])

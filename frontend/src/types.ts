@@ -31,21 +31,34 @@ export type RiskLevel = 'low' | 'medium' | 'high' | 'critical'
 export type InvestigationStatus = 'running' | 'completed' | 'failed' | 'uncertain'
 
 export type StopReason =
+  | 'llm_stop'
   | 'sufficient'
   | 'no_further_leads'
   | 'max_iterations'
   | 'no_new_evidence'
   | 'source_exhausted'
   | 'error'
+  | 'no_actionable_ioc'
 
 export type SourceStatus = 'queried' | 'failed' | 'skipped'
 
-export type SkipReason = 'duplicate' | 'disabled' | 'no_key' | 'unplanned' | 'no_fetcher'
+export type SkipReason =
+  | 'duplicate'
+  | 'disabled'
+  | 'no_key'
+  | 'unplanned'
+  | 'no_fetcher'
+  | 'retry_exhausted'
+  | 'rate_limit_exhausted'
+  | 'budget_exhausted'
 
 export type SourceStatusForUi =
   | 'idle'
   | 'querying'
   | 'done'
+  | 'no_records'
+  | 'cached'
+  | 'degraded'
   | 'flagged'
   | 'failed'
   | 'skipped'
@@ -68,6 +81,23 @@ export interface SourceSignal extends JsonObject {
 
 export interface EvidenceNormalized extends JsonObject {
   signal?: SourceSignal
+  record_status?: 'records_found' | 'no_records'
+  _reliability?: SourceReliabilityMeta
+}
+
+export interface SourceReliabilityMeta extends JsonObject {
+  status: 'records_found' | 'no_records' | 'tool_unavailable'
+  availability: 'available' | 'degraded' | 'unavailable'
+  target: string
+  from_cache: boolean
+  cache_stale: boolean
+  attempts: number
+  timeout_seconds: number
+  error_kind: string | null
+  detail: string | null
+  cache_fetched_at?: string | null
+  latency_ms?: number | null
+  request_version?: string
 }
 
 export interface Evidence {
@@ -78,6 +108,7 @@ export interface Evidence {
   normalized: EvidenceNormalized
   verdict: Verdict
   error: string | null
+  error_kind?: string | null
   derived_from: string | null
   fetched_at: string
 }
@@ -125,7 +156,28 @@ export interface ReportContent {
   uncertainty_reason: UncertaintyReason | null
   successful_sources: string[]
   failed_sources: string[]
+  degraded_sources: string[]
+  live_source_coverage: number
+  degraded_source_coverage: number
+  target_source_coverage: Record<string, JsonObject>
   missing_capabilities: string[]
+  source_statuses: SourceReliabilityStatus[]
+  evidence_limitations: string[]
+}
+
+export interface SourceReliabilityStatus {
+  evidence_id: string
+  source: string
+  target: string
+  status: 'records_found' | 'no_records' | 'tool_unavailable'
+  availability: 'available' | 'degraded' | 'unavailable'
+  from_cache: boolean
+  cache_stale: boolean
+  attempts: number
+  error_kind: string | null
+  detail: string | null
+  latency_ms: number | null
+  request_version: string
 }
 
 export interface InvestigationResult {
@@ -142,11 +194,60 @@ export interface InvestigationResult {
   risk_score: number | null
   risk_level: RiskLevel | string | null
   report: ReportContent | null
+  extracted_iocs?: ExtractedIOC[]
+  raw_alert?: JsonObject | null
+  alert_context?: AlertContext | null
 }
 
-export interface InvestigateRequest {
-  indicator: string
+export interface AuditCheck {
+  name: string
+  passed: boolean
+  applicable: boolean
+  detail: string
+  evidence_refs: string[]
+  log_refs: string[]
 }
+
+export interface AuditReport {
+  schema_version: string
+  investigation_id: string
+  profile: 'full_investigation' | 'no_actionable_ioc' | 'failed' | string
+  complete: boolean
+  score: number
+  checks: AuditCheck[]
+  broken_links: string[]
+  semantic_grounding_status: 'not_evaluated' | string
+}
+
+export interface ExtractedIOC {
+  value: string
+  type: IndicatorType
+  source_paths: string[]
+  roles: string[]
+  queryable: boolean
+}
+
+export interface AlertEntity {
+  value: string
+  type: string
+  source_paths: string[]
+  roles: string[]
+  queryable: false
+}
+
+export interface AlertContext {
+  timestamp: string | null
+  rule_id: string | null
+  rule_name: string | null
+  severity: string | null
+  event_type: string | null
+  internal_entities: AlertEntity[]
+  redacted_fields: number
+}
+
+export type InvestigateRequest =
+  | { indicator: string; alert?: never }
+  | { indicator?: never; alert: JsonObject }
 
 export interface HealthResponse {
   status: string
@@ -175,6 +276,7 @@ export interface EvidenceItem extends Evidence {
   fetchedAt: string
   sourceSignal: SourceSignal | null
   sourceSignalVerdict: SourceSignalVerdict | null
+  reliability: SourceReliabilityMeta | null
 }
 
 export interface AgentLogEntry extends AgentLog {
@@ -206,4 +308,7 @@ export interface Investigation {
   evidenceItems: EvidenceItem[]
   agentLogs: AgentLogEntry[]
   sourceGroups: SourceGroup[]
+  extractedIocs: ExtractedIOC[]
+  rawAlert: JsonObject | null
+  alertContext: AlertContext | null
 }

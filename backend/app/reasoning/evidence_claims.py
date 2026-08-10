@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.models import Claim
+from app.reasoning.eligibility import is_decision_usable
 
 
 def build_source_claims(summaries: list[dict[str, Any]]) -> list[Claim]:
@@ -14,7 +15,7 @@ def build_source_claims(summaries: list[dict[str, Any]]) -> list[Claim]:
     # the primary domain/IP enrichment path, not a separate investigation target.
     claims: list[Claim] = []
     for summary in summaries:
-        if summary.get("error"):
+        if not is_decision_usable(summary):
             continue
         if summary.get("pivot_scope") == "strategic":
             continue

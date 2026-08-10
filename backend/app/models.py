@@ -82,6 +82,7 @@ class StopReason(str, Enum):
     no_new_evidence   = "no_new_evidence"    # RESERVED for L4
     source_exhausted  = "source_exhausted"   # RESERVED for L4
     error             = "error"              # RESERVED for L4 (unrecoverable failure)
+    no_actionable_ioc = "no_actionable_ioc"  # alert parsed successfully but yielded no public IOC
 
 
 class SourceStatus(str, Enum):
@@ -92,9 +93,64 @@ class SourceStatus(str, Enum):
     skipped = "skipped"
 
 
+class SourceQueryOutcome(str, Enum):
+    """Deterministic result of one external source lookup.
+
+    ``no_records`` means the source answered successfully and had no matching record;
+    ``tool_unavailable`` means no trustworthy answer was obtained.  Keeping these states
+    separate prevents an outage from being reported as negative OSINT evidence.
+    """
+
+    records_found = "records_found"
+    no_records = "no_records"
+    tool_unavailable = "tool_unavailable"
+
+
 # ---------------------------------------------------------------------------
 # Core models
 # ---------------------------------------------------------------------------
+
+
+class ExtractedIOC(BaseModel):
+    """One normalized IOC deterministically extracted from an input alert."""
+
+    value: str
+    type: IndicatorType
+    source_paths: list[str] = Field(default_factory=list)
+    roles: list[str] = Field(default_factory=list)
+    queryable: bool = True
+
+
+class AlertEntity(BaseModel):
+    """Non-queryable alert entity retained as analyst context."""
+
+    value: str
+    type: str
+    source_paths: list[str] = Field(default_factory=list)
+    roles: list[str] = Field(default_factory=list)
+    queryable: bool = False
+
+
+class AlertContext(BaseModel):
+    """Bounded deterministic alert summary safe to expose to agent prompts."""
+
+    timestamp: str | None = None
+    rule_id: str | None = None
+    rule_name: str | None = None
+    severity: str | None = None
+    event_type: str | None = None
+    internal_entities: list[AlertEntity] = Field(default_factory=list)
+    redacted_fields: int = 0
+
+
+class ThreatInput(BaseModel):
+    """Normalized input envelope consumed by the supervisor graph."""
+
+    display_value: str
+    type: IndicatorType
+    iocs: list[ExtractedIOC] = Field(default_factory=list)
+    raw_alert: dict[str, Any] | None = None
+    alert_context: AlertContext | None = None
 
 
 class Evidence(BaseModel):
@@ -163,6 +219,23 @@ class Claim(BaseModel):
     evidence_refs: list[str]               # >=1 existing evidence id (grounding-enforced, D7)
 
 
+class SourceReliabilityStatus(BaseModel):
+    """Auditable source outcome copied into the final report."""
+
+    evidence_id: str
+    source: str
+    target: str
+    status: SourceQueryOutcome
+    availability: str                     # available | degraded | unavailable
+    from_cache: bool = False
+    cache_stale: bool = False
+    attempts: int = 0
+    error_kind: str | None = None
+    detail: str | None = None
+    latency_ms: float | None = None
+    request_version: str = "v1"
+
+
 class ReportContent(BaseModel):
     """The authoritative L3 report (D6). Persisted as JSON in ReportRow.content."""
 
@@ -178,9 +251,16 @@ class ReportContent(BaseModel):
     rationale: str = ""                    # narrative — rule string or validated LLM text
     # L4 uncertain-status fields (D-a) — populated only when status=uncertain; deterministic, not LLM.
     uncertainty_reason: str | None = None                          # no_evidence_gathered / conflicting_evidence / inconclusive
-    successful_sources: list[str] = Field(default_factory=list)    # evidence with error is None
+    successful_sources: list[str] = Field(default_factory=list)    # live/fresh-cache answers
     failed_sources: list[str] = Field(default_factory=list)        # evidence with error is not None (called but broke)
+    degraded_sources: list[str] = Field(default_factory=list)      # stale cache after live failure
+    live_source_coverage: float = 0.0
+    degraded_source_coverage: float = 0.0
+    target_source_coverage: dict[str, dict[str, Any]] = Field(default_factory=dict)
     missing_capabilities: list[str] = Field(default_factory=list)  # planned but never called (disabled/no-key/offline)
+    # External-source reliability is deterministic harness output, never LLM-authored.
+    source_statuses: list[SourceReliabilityStatus] = Field(default_factory=list)
+    evidence_limitations: list[str] = Field(default_factory=list)
 
 
 class InvestigationResult(BaseModel):
@@ -200,6 +280,9 @@ class InvestigationResult(BaseModel):
     risk_score: float | None = None
     risk_level: str | None = None
     report: ReportContent | None = None
+    extracted_iocs: list[ExtractedIOC] = Field(default_factory=list)
+    raw_alert: dict[str, Any] | None = None
+    alert_context: AlertContext | None = None
 
 
 class SourcePlan(BaseModel):

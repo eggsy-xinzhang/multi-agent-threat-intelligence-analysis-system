@@ -12,7 +12,7 @@
 
 当前信息足够进入前端实现规划，但第一版必须收窄边界：
 
-- 第一版前端做“输入 IOC -> 调用后端同步调查 -> 展示完成后的报告、证据、日志、源详情”。
+- 第一版前端做“输入单 IOC 或完整 JSON Alert -> 调用后端同步调查 -> 展示提取 IOC、完成后的报告、证据、日志、源详情”。
 - 不承诺运行中实时日志流，因为当前后端没有 `/logs`、SSE 或 WebSocket。
 - Agent Lab 第一版应实现为“Source / Evidence Inspector”，不要把每个 OSINT source 称为真实 agent。
 - 全局追问和单源追问没有后端 API，第一版应隐藏、禁用或明确标记 mock-only。
@@ -30,10 +30,10 @@
 - 查询调查：`GET /api/v1/investigations/{investigation_id}`
 - 查询报告：`GET /api/v1/investigations/{investigation_id}/report`
 - 健康检查：`GET /health`
-- 调查入口实际调用 `run_supervisor_system(body.indicator, store=store)`
+- 调查入口要求 `{indicator:string}` 与 `{alert:object}` 二选一，并调用统一 `run_supervisor_system()`
 - 结果模型为 `InvestigationResult`
 - 报告模型为 `ReportContent`
-- 持久化内容包括 investigations、evidence、agent_logs、reports、claims
+- 持久化内容包括 investigations、investigation_inputs（脱敏 Alert + extracted_iocs）、evidence、agent_logs、reports、claims
 
 后端目前没有看到的能力：
 
@@ -58,11 +58,11 @@
 - `Evidence`: source raw/normalized/error/verdict/derived_from/fetched_at
 - `AgentLog`: step/component/action/detail/timestamp；`detail` 在模型上是 string，但部分 action 会写入 JSON 字符串，前端 adapter 需要尝试解析
 - `ReportContent`: verdict/confidence/risk_score/risk_level/risk_factors/evidence_claims/gaps/recommended_actions/rationale/uncertain fields
-- `InvestigationResult`: investigation snapshot + evidence/logs + L3 scalar mirrors + report
+- `InvestigationResult`: investigation snapshot + evidence/logs + L3 scalar mirrors + report + `extracted_iocs/raw_alert/alert_context`
 
 注意：
 
-- `IndicatorType` 虽然枚举包含 `url/hash/alert`，但当前 `detect_and_validate()` 只确认 IP(v4/v6)/domain。前端不要把 URL/hash/alert 作为后端 confirmed 输入能力。
+- 单 IOC 已确认 IP(v4/v6)/domain/HTTP(S) URL/hash 格式；Alert 必须通过独立的完整 JSON object 模式提交。hash 当前无 source adapter，可能得到 unknown/uncertain，但不会被输入验证拒绝。
 - IP 判断由 Python `ipaddress.ip_address()` 完成，因此后端可接受 IPv4 和 IPv6。前端提示文案应写 `IP(v4/v6)/domain`，不要照搬参考 HTML 的 IPv4-only 正则。
 - `Verdict` 与 `SourceSignalVerdict` 必须在前端 domain types 中分离；`harmless` 不能混入系统级 verdict。
 
@@ -124,11 +124,12 @@ Image #2 目标：
 | 能力 | endpoint / source | 请求参数 | 响应字段 | 状态 | 说明 |
 |---|---|---|---|---|---|
 | 健康检查 | `GET /health` | 无 | `{status:"ok"}` | confirmed | 可用于简单连接状态 |
-| 创建调查 | `POST /api/v1/investigations` | `{indicator:string}` | `201 + InvestigationResult` | confirmed | 同步执行并返回完整 snapshot；客户端必须用 `response.ok` / 2xx 判断成功，不要写死 200 |
+| 创建调查 | `POST /api/v1/investigations` | `{indicator:string}` xor `{alert:object}` | `201 + InvestigationResult` | confirmed | 同步执行并返回完整 snapshot；Alert 可提取 0..N IOC |
 | 查询调查 | `GET /api/v1/investigations/{id}` | path id | `InvestigationResult` | confirmed | 用于刷新/恢复历史结果 |
 | 查询报告 | `GET /api/v1/investigations/{id}/report` | path id | `ReportContent` | confirmed | report 不存在返回 404 |
-| 输入类型枚举 | `IndicatorType` | `ip/domain/url/hash/alert` | enum | draft | 枚举存在，但实际只确认 IP(v4/v6)/domain |
-| 后端实际输入验证 | `detect_and_validate()` | raw string | `ip(v4/v6)/domain` 或 422 | confirmed | URL/hash/alert 当前不应开放为真能力 |
+| 正式审计 | `GET /api/v1/investigations/{id}/audit` | path id | `AuditReport` | confirmed | 返回持久化 audit-v2：profile、complete、score、checks（含 applicable）、broken_links、semantic_grounding_status；调查不存在返回 404 |
+| 输入类型枚举 | `IndicatorType` | `ip/domain/url/hash/alert` | enum | confirmed | `alert` 表示完整 JSON Alert 调查 |
+| 后端实际输入验证 | `parse_threat_input()` | IOC string 或 JSON object | normalized input + extracted_iocs 或 422 | confirmed | Alert 过滤私网/传感器元数据，记录 source_paths |
 | investigation status | `InvestigationStatus` | 无 | `running/completed/failed/uncertain` | confirmed | 前端必须全量处理 |
 | system verdict | `Verdict` | 无 | `malicious/suspicious/benign/unknown/null` | confirmed | result scalar 可能为 null |
 | evidence verdict | `Evidence.verdict` | 无 | `malicious/suspicious/benign/unknown` | confirmed | Pydantic 默认 `unknown`，响应里按非 nullable 处理 |
@@ -149,7 +150,7 @@ Image #2 目标：
 | 场景 | 后端表现 | 前端处理 |
 |---|---|---|
 | missing body / invalid schema | 422 validation error；`detail` 通常是 `{loc,msg,type}[]` | 归一化为可读文本后展示 |
-| unrecognized indicator | 422 detail string | 保留输入，提示当前仅支持 IP(v4/v6)/domain |
+| unrecognized indicator / invalid Alert JSON object | 422 detail string/validation list | 保留输入并展示具体格式错误 |
 | investigation id not found | 404 | detail page 显示 not found |
 | report not found | 404 | report card 显示暂无报告，不应崩溃 |
 | backend exception | 500 或 fetch error | 全局 error state + retry |
@@ -158,6 +159,7 @@ Image #2 目标：
 日志 detail 处理约定：
 
 - `action === "skipped"` 时，当前 Executor 写入的 `detail` 是 JSON 字符串：`{"skip_reason":"duplicate|disabled|no_key|unplanned|no_fetcher","detail":"..."}`。
+- `action ∈ {"queried","failed"}` 的 Executor 结果使用 `kind="source_query_outcome"`，包含 `evidence_id/source/target/status/error/error_kind/derived_from`；前端应显示紧凑结果，机器审计用 `evidence_id` 连接 Evidence。
 - 前端 adapter 必须 `try/catch JSON.parse(log.detail)`，解析成功则保留 `parsedDetail`，用于 source status 推导和友好文案。
 - skip label 建议：`duplicate -> 已跳过重复查询`、`disabled -> 来源已禁用`、`no_key -> 缺少 API key`、`unplanned -> 不在当前计划`、`no_fetcher -> 来源未实现`。
 - 其它 log action 的 `detail` 也可能是 JSON 字符串，例如 `llm_fallback`、`llm_metadata`、`next_action_dropped`；adapter 应采用通用“可解析则结构化、不可解析则纯文本”的规则。
@@ -168,14 +170,15 @@ Image #2 目标：
 
 页面目标：
 
-- 输入 IOC
+- 默认进入“完整 Alert”，可切换到“单个 IOC”；Alert 支持 textarea 和 `.json` 文件导入，并在浏览器侧校验 JSON object
 - 触发后端调查
 - 展示完整调查结果、证据链、推荐动作和 agent log
 
 API：
 
 - `POST /api/v1/investigations`
-- body: `{ "indicator": string }`
+- body: `{ "indicator": string }` 或 `{ "alert": object }`，必须二选一
+- Alert 响应读取 `extracted_iocs[]`，即使长度为 0 也正常展示；0 IOC 终态为 `uncertain/no_actionable_ioc`
 - success response: `201 + InvestigationResult`
 
 UI 映射：
@@ -258,7 +261,7 @@ UI 映射：
 | UI 区域 | 字段 | 处理规则 |
 |---|---|---|
 | source sidebar | `unique(evidence.source)` + known source order | known order 基于后端 Source enum：dns/whois/abuseipdb/urlhaus/virustotal/otx/shodan；不要照抄 demo 的 6 源。没出现的 source 不显示或显示 disabled |
-| source status dot | grouped evidence/logs | error -> failed；queried -> done；skipped only -> skipped；skipped 状态优先读取 parsed `skip_reason` 显示 disabled/no_key/no_fetcher 等友好标签 |
+| source status dot | grouped evidence/logs + `normalized._reliability` | `tool_unavailable`/error -> failed；`no_records` -> 未发现记录；fresh cache -> 缓存命中；stale cache -> 缓存降级；queried -> done；skipped only -> skipped；不得把 unavailable 显示成 no records |
 | raw data card | `evidence.raw_data` | JSON viewer，默认折叠 |
 | normalized card | `evidence.normalized` | 常见字段 KV + JSON fallback |
 | signal card | `normalized.signal` | source_score/source_verdict/categories/entity fields；`source_verdict` 使用独立 `SourceSignalVerdict` union，包含 `harmless` |
@@ -297,6 +300,7 @@ UI 映射：
 | `evidence[].normalized` | `normalized` | Source Inspector normalized panel | object | no | `{}` | confirmed |
 | `evidence[].normalized.signal` | `sourceSignal` | source signal chip/card | object | no | hide signal section | confirmed |
 | `evidence[].normalized.signal.source_verdict` | `sourceSignalVerdict` | source signal chip/card | enum | no | `unknown` | confirmed |
+| `evidence[].normalized._reliability` | `reliability` | source tile/normalized panel | object | no | legacy evidence fallback | confirmed；含 status/availability/cache/attempt/timeout |
 | `evidence[].verdict` | `evidenceVerdict` | Source Inspector schema/raw detail only；不要用于 source card 着色或标签 | enum | yes | `unknown` | confirmed；当前所有 fetcher 均不写业务 verdict，实际恒定为 `unknown` |
 | `evidence[].error` | `sourceError` | source tile/detail error | string/null | no | success if null | confirmed |
 | `evidence[].derived_from` | `derivedFrom` | pivot badge | string/null | no | hide | confirmed |
@@ -319,7 +323,13 @@ UI 映射：
 | `report.uncertainty_reason` | `uncertaintyReason` | uncertain panel | string/null | no | hide | confirmed |
 | `report.successful_sources` | `successfulSources` | coverage panel | string[] | no | hide | confirmed |
 | `report.failed_sources` | `failedSources` | coverage panel | string[] | no | hide | confirmed |
+| `report.degraded_sources` | `degradedSources` | coverage panel | string[] | no | hide | confirmed; stale cache only, not a successful live source |
+| `report.live_source_coverage` | `liveSourceCoverage` | coverage panel | number | no | 0 | confirmed; excludes stale fallback |
+| `report.degraded_source_coverage` | `degradedSourceCoverage` | coverage panel | number | no | 0 | confirmed |
+| `report.target_source_coverage` | `targetSourceCoverage` | per-IOC coverage panel | object | no | empty state | confirmed; alert investigations must prefer this over the aggregate |
 | `report.missing_capabilities` | `missingCapabilities` | coverage panel | string[] | no | hide | confirmed |
+| `report.source_statuses[]` | `sourceStatuses` | Source Reliability | array | no | empty state | confirmed |
+| `report.evidence_limitations[]` | `evidenceLimitations` | Evidence Limitations | string[] | no | empty state | confirmed；确定性生成，不由 LLM 编写 |
 | template `REPORT_DATA.summary` | none | none | demo | no | do not use | mock-only |
 | template `AGENT_DATA.action` | none | none | demo | no | do not use as truth | mock-only |
 | screenshot `SOLARSHIFT` | none | none | demo | no | do not use | mock-only |

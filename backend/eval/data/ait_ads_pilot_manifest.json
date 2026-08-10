@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "source_dataset": "AIT Alert Data Set (AIT-ADS)",
+  "evaluation_role": "pilot",
+  "dataset_split": "dev",
+  "selection_seed": "osint-agent-ait-ads-holdout-v1",
+  "split_unit": "scenario",
+  "pilot_scenarios": [
+    "harrison",
+    "wardbeck"
+  ],
+  "reserved_scenarios": [
+    "fox",
+    "russellmitchell",
+    "santos",
+    "shaw",
+    "wheeler",
+    "wilson"
+  ],
+  "labels_sha256": "633e09b42772eabbbe5b48598220860eead60b7352efb01973fc45a5034290c0",
+  "converter_sha256": "54262f642a157e63a076cc7c184dd3c5c351e66c2f8efa5ee09518a9d959e816",
+  "product_parser_sha256": "b321879fb8a628b1aed40a18b0329470e889bc8671f9f5709979a70d004d4136",
+  "candidate_content_sha256": "217337dbff4f7e395265c7e609d7873fec53279fbfd22cf0a65d61ae71867b4c",
+  "label_policy": "AIT-ADS time windows are context only. All candidates remain unknown until independent expert adjudication; temporal overlap is never a verdict.",
+  "pilot_reason": "These scenarios and candidates were inspected while the converter and evaluation protocol were developed; they are not an independent holdout.",
+  "sampling_policy": "Deterministic round-robin over scenario-set, temporal context, and IOC type; all occurrences are aggregated before sampling.",
+  "candidate_count": 150,
+  "available_unique_candidates": 2253,
+  "requested_limit": 150,
+  "files": [
+    {
+      "name": "harrison_aminer.json",
+      "bytes": 8693273,
+      "lines": 10194,
+      "sha256": "bf10cf4aae7513f02da68b6bf5221c8bdc2a7ecffde25d534455da7f1823dd92"
+    },
+    {
+      "name": "harrison_wazuh.json",
+      "bytes": 632912134,
+      "lines": 583754,
+      "sha256": "6c5571aca9b55812f7497a929008a740515c9f866f026f25ddf94cc01ac1ad10"
+    },
+    {
+      "name": "wardbeck_aminer.json",
+      "bytes": 2583498,
+      "lines": 3053,
+      "sha256": "cc4f073ff9f7bea57b17aa263d58c7cc0b4a7a3b9499cdf3491cf1510d3a98bd"
+    },
+    {
+      "name": "wardbeck_wazuh.json",
+      "bytes": 96564119,
+      "lines": 88204,
+      "sha256": "b4e483c67e4de2a20b1b559692981e912fb83f1d1831b6e1f7e5760b16fe7117"
+    }
+  ]
+}

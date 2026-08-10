@@ -14,6 +14,7 @@ from typing import Any
 
 from app.models import Evidence, Source
 from app.osint.errors import classify_error
+from app.osint.transport import transport_timeout
 
 # AbuseIPDB numeric category codes → human-readable names (subset used by the scorer).
 _CATEGORY_MAP: dict[int, str] = {
@@ -125,7 +126,7 @@ class AbuseIPDBFetcher:
                 investigation_id=investigation_id,
                 source=Source.abuseipdb,
                 raw_data=raw,
-                normalized={"signal": sig, **ctx},
+                normalized={"signal": sig, **ctx, "record_status": "records_found"},
             )
         except Exception as exc:
             return Evidence(
@@ -144,5 +145,5 @@ class AbuseIPDBFetcher:
             url,
             headers={"Key": api_key, "Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=transport_timeout(10)) as resp:
             return json.loads(resp.read().decode())

@@ -6,6 +6,9 @@ sources:
     api_key_env: ~
     enabled: true
     timeout: 5
+    cache_ttl_seconds: 300
+    stale_if_error_seconds: 3600
+    request_version: dns-a-ptr-v1
 
   - name: whois
     tier: 1
@@ -14,6 +17,9 @@ sources:
     api_key_env: ~
     enabled: true
     timeout: 10
+    cache_ttl_seconds: 86400
+    stale_if_error_seconds: 604800
+    request_version: whois-rdap-v1
 
   - name: abuseipdb
     tier: 1
@@ -22,6 +28,9 @@ sources:
     api_key_env: ABUSEIPDB_API_KEY 
     enabled: True
     timeout: 10
+    cache_ttl_seconds: 1800
+    stale_if_error_seconds: 86400
+    request_version: abuseipdb-check-90d-v1
 
   - name: urlhaus
     tier: 1
@@ -30,6 +39,9 @@ sources:
     api_key_env: URLHAUS_API_KEY
     enabled: True
     timeout: 10
+    cache_ttl_seconds: 1800
+    stale_if_error_seconds: 86400
+    request_version: urlhaus-host-url-v1
 
   - name: virustotal
     tier: 2
@@ -38,6 +50,9 @@ sources:
     api_key_env: VIRUSTOTAL_API_KEY
     enabled: True
     timeout: 15
+    cache_ttl_seconds: 1800
+    stale_if_error_seconds: 86400
+    request_version: virustotal-v3-reputation-v1
 
   - name: otx
     tier: 2
@@ -46,6 +61,9 @@ sources:
     api_key_env: OTX_API_KEY
     enabled: true
     timeout: 15
+    cache_ttl_seconds: 1800
+    stale_if_error_seconds: 86400
+    request_version: otx-general-v1
 
   - name: shodan
     tier: 2
@@ -54,3 +72,6 @@ sources:
     api_key_env: SHODAN_API_KEY
     enabled: false
     timeout: 10
+    cache_ttl_seconds: 1800
+    stale_if_error_seconds: 86400
+    request_version: shodan-host-v1

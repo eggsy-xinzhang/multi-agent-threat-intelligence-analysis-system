@@ -16,6 +16,9 @@ dependencies = [
     "python-dotenv>=1.2.2",
 ]
 
+[project.optional-dependencies]
+observability = ["trulens-apps-langgraph>=2.8.1,<3"]
+
 [dependency-groups]
 dev = ["pytest", "pyright", "ruff", "httpx2"]
 

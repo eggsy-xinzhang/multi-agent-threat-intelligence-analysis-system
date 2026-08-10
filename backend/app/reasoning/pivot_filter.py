@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import urllib.parse
 from typing import Any
 
 from app.core.config import PivotConfig
@@ -8,6 +9,24 @@ from app.core.config import PivotConfig
 # Only these are promotable to a subgoal — everything else (hash, alert, unknown) is
 # skipped rather than producing a corrupted subgoal with a mismatched target_type.
 _PROMOTABLE_TYPES = frozenset({"ip", "domain", "url"})
+
+
+def pivot_target_key(target_type: str, value: str) -> str:
+    """Return the canonical strategic-pivot identity used by every safety ledger.
+
+    Domain/IP case and a trailing DNS root dot are cosmetic. For URLs only the scheme
+    and authority are case-insensitive; path/query case remains significant. Including
+    target_type prevents unlike indicator kinds with the same text from colliding.
+    """
+    normalized = value.strip()
+    if target_type == "url":
+        parsed = urllib.parse.urlsplit(normalized)
+        normalized = urllib.parse.urlunsplit(
+            parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower())
+        )
+    else:
+        normalized = normalized.rstrip(".").lower()
+    return f"{target_type}|{normalized}"
 
 
 def filter_pivot_candidates(
@@ -56,10 +75,12 @@ def filter_pivot_candidates(
     else:
         selective = list(promotable)
 
-    # Gate 2: dedup by value, keep strongest (lowest group_size) instance
+    # Gate 2: dedup by canonical target identity, keep the strongest (lowest
+    # group_size) instance. This also prevents cosmetic domain/URL variants from
+    # fragmenting the global pivot budget.
     best_by_value: dict[str, dict[str, Any]] = {}
     for c in selective:
-        value = c["candidate_value"]
+        value = pivot_target_key(c["candidate_type"], c["candidate_value"])
         existing = best_by_value.get(value)
         if existing is None or c.get("group_size", 0) < existing.get("group_size", 0):
             best_by_value[value] = c
@@ -73,7 +94,7 @@ def filter_pivot_candidates(
 
 
 def build_pivot_subgoal(candidate: dict[str, Any]) -> dict[str, Any]:
-    """L4 T11 — construct what a pivot subgoal WOULD look like for a surviving candidate.
+    """L4 T11/T13 — construct an executable subgoal for a surviving candidate.
 
     Only call this with candidates that passed filter_pivot_candidates() — those are
     already guaranteed to have a promotable candidate_type (_PROMOTABLE_TYPES), so
@@ -81,12 +102,8 @@ def build_pivot_subgoal(candidate: dict[str, Any]) -> dict[str, Any]:
     fallback was wrong and has been removed in favor of filtering non-promotable types
     upstream).
 
-    This is the planning artifact (observable in state/logs), not an executable
-    instruction — nothing in the graph currently routes to this subgoal. T12
-    (pivot_scope isolation) is done, making execution SAFE from a scoring perspective.
-    The missing piece is graph-level dispatch (T13, not yet scheduled): a new
-    Orchestrator branch that routes pivot_plan entries to Executor rather than always
-    looping back on the primary indicator. See PivotConfig's docstring.
+    Orchestrator adds lineage/depth fields, queues it, and T13 may dispatch it. T12's
+    pivot_scope isolation keeps its evidence out of the primary risk score.
     """
     return {
         "target": candidate["candidate_value"],

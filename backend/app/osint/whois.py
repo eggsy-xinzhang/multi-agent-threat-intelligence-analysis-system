@@ -8,6 +8,7 @@ from ipwhois import IPWhois
 
 from app.models import Evidence, Source, Verdict
 from app.osint.errors import classify_error
+from app.osint.transport import transport_timeout
 
 # python-whois and ipwhois ship no type stubs; cast to Any at the call site
 # so pyright does not error on attribute access throughout this module.
@@ -42,7 +43,8 @@ class WhoisFetcher:
     # ------------------------------------------------------------------
 
     def _domain_whois(self, indicator: str, investigation_id: str) -> Evidence:
-        data: Any = cast(Any, whois.whois(indicator))
+        timeout = max(1, int(transport_timeout(10)))
+        data: Any = cast(Any, whois.whois(indicator, timeout=timeout))
 
         creation = data.creation_date
         if isinstance(creation, list):
@@ -59,6 +61,11 @@ class WhoisFetcher:
             "name_servers": sorted({ns.lower() for ns in name_servers if ns}),
             "country": data.country,
         }
+        normalized["record_status"] = (
+            "records_found"
+            if any(value for key, value in normalized.items() if key != "record_status")
+            else "no_records"
+        )
         return Evidence(
             investigation_id=investigation_id,
             source=Source.whois,
@@ -68,7 +75,10 @@ class WhoisFetcher:
         )
 
     def _ip_whois(self, indicator: str, investigation_id: str) -> Evidence:
-        result: dict[str, Any] = IPWhois(indicator).lookup_rdap(depth=1)
+        timeout = max(1, int(transport_timeout(5)))
+        result: dict[str, Any] = IPWhois(indicator, timeout=timeout).lookup_rdap(
+            depth=1, retry_count=0, rate_limit_timeout=timeout
+        )
         network: dict[str, Any] = result.get("network") or {}
 
         normalized: dict[str, Any] = {
@@ -77,6 +87,11 @@ class WhoisFetcher:
             "netblock": network.get("cidr"),
             "country": network.get("country"),
         }
+        normalized["record_status"] = (
+            "records_found"
+            if any(value for key, value in normalized.items() if key != "record_status")
+            else "no_records"
+        )
         return Evidence(
             investigation_id=investigation_id,
             source=Source.whois,

@@ -55,24 +55,27 @@ def test_domain_returns_a_records() -> None:
     assert ev.raw_data["records"] == ["93.184.216.34", "93.184.216.35"]
 
 
-def test_domain_nxdomain_returns_error_evidence() -> None:
+def test_domain_nxdomain_returns_no_records_evidence() -> None:
     with patch("dns.resolver.resolve") as mock_resolve:
         mock_resolve.side_effect = dns.resolver.NXDOMAIN()
         ev = DnsFetcher().fetch("nonexistent.invalid", "inv-1")
 
-    assert ev.error is not None
+    assert ev.error is None
     assert ev.normalized["resolves"] is False
     assert ev.normalized["a_records"] == []
+    assert ev.normalized["record_status"] == "no_records"
+    assert ev.raw_data["records"] == []
     assert ev.verdict == Verdict.unknown
 
 
-def test_domain_no_answer_returns_error_evidence() -> None:
+def test_domain_no_answer_returns_no_records_evidence() -> None:
     with patch("dns.resolver.resolve") as mock_resolve:
         mock_resolve.side_effect = dns.resolver.NoAnswer()
         ev = DnsFetcher().fetch("example.com", "inv-1")
 
-    assert ev.error is not None
+    assert ev.error is None
     assert ev.normalized["resolves"] is False
+    assert ev.normalized["record_status"] == "no_records"
 
 
 # ---------------------------------------------------------------------------
@@ -93,13 +96,14 @@ def test_ip_returns_ptr() -> None:
     assert ev.normalized["a_records"] == []
 
 
-def test_ip_ptr_failure_returns_error_evidence() -> None:
+def test_ip_ptr_nxdomain_returns_no_records_evidence() -> None:
     with patch("dns.reversename.from_address") as mock_rev, \
          patch("dns.resolver.resolve") as mock_resolve:
         mock_rev.return_value = "4.216.184.93.in-addr.arpa."
         mock_resolve.side_effect = dns.resolver.NXDOMAIN()
         ev = DnsFetcher().fetch("93.184.216.34", "inv-1")
 
-    assert ev.error is not None
+    assert ev.error is None
     assert ev.normalized["resolves"] is False
     assert ev.normalized["ptr"] is None
+    assert ev.normalized["record_status"] == "no_records"

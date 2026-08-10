@@ -4,10 +4,12 @@ from typing import Any
 
 from app.core.config import ScoringConfig
 from app.reasoning.correlation import compute_agreement
+from app.reasoning.eligibility import is_decision_usable
 
 _NO_EVIDENCE_GATHERED = "no_evidence_gathered"
 _CONFLICTING_EVIDENCE = "conflicting_evidence"
 _INCONCLUSIVE = "inconclusive"
+_DEGRADED_CACHE_ONLY = "degraded_cache_only"
 
 
 def classify_uncertainty_reason(
@@ -26,6 +28,8 @@ def classify_uncertainty_reason(
     """
     if not summaries or all(s.get("error") for s in summaries):
         return _NO_EVIDENCE_GATHERED
+    if not any(is_decision_usable(s) for s in summaries):
+        return _DEGRADED_CACHE_ONLY
     if compute_agreement(summaries, scoring_cfg) == 0.0:
         return _CONFLICTING_EVIDENCE
     return _INCONCLUSIVE

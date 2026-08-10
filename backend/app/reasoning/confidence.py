@@ -4,6 +4,7 @@ import math
 from typing import Any
 
 from app.core.config import ScoringConfig
+from app.reasoning.eligibility import is_decision_usable
 
 
 def compute_confidence(
@@ -26,7 +27,7 @@ def compute_confidence(
     n_eff = sum(
         cfg.reliability(s["source"])
         for s in summaries
-        if not s.get("error") and s.get("pivot_scope") != "strategic"
+        if is_decision_usable(s) and s.get("pivot_scope") != "strategic"
     )
     raw = (1.0 - math.exp(-cfg.confidence.k * n_eff)) * agreement
     return max(0.0, min(1.0, raw))

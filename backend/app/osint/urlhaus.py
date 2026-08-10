@@ -23,6 +23,7 @@ from typing import Any
 
 from app.models import Evidence, Source
 from app.osint.errors import classify_error
+from app.osint.transport import transport_timeout
 
 _API_URL = "https://urlhaus-api.abuse.ch/v1/host/"
 _URL_API = "https://urlhaus-api.abuse.ch/v1/url/"
@@ -155,7 +156,13 @@ class URLHausFetcher:
                 investigation_id=investigation_id,
                 source=Source.urlhaus,
                 raw_data=raw,
-                normalized={"signal": sig, **ctx},
+                normalized={
+                    "signal": sig,
+                    **ctx,
+                    "record_status": (
+                        "records_found" if raw.get("query_status") == "ok" else "no_records"
+                    ),
+                },
             )
         except Exception as exc:
             return Evidence(
@@ -172,5 +179,5 @@ class URLHausFetcher:
         api, field = (_URL_API, "url") if is_url else (_API_URL, "host")
         data = urllib.parse.urlencode({field: indicator}).encode()
         req = urllib.request.Request(api, data=data, headers={"Auth-Key": key})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=transport_timeout(10)) as resp:
             return json.loads(resp.read().decode())

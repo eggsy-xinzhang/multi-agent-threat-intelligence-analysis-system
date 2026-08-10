@@ -21,6 +21,9 @@ class SourceConfig:
     enabled: bool
     timeout: int
     api_key_env: str | None = None   # env-var name that holds the API key, if any
+    cache_ttl_seconds: int = 3600
+    stale_if_error_seconds: int = 86400
+    request_version: str = "v1"
 
     def key_available(self) -> bool:
         """True when the source's API key env var is set and non-empty."""
@@ -72,6 +75,9 @@ class SourceRegistry:
                 enabled=bool(entry["enabled"]),
                 timeout=int(entry["timeout"]),
                 api_key_env=entry.get("api_key_env") or None,
+                cache_ttl_seconds=int(entry.get("cache_ttl_seconds", 3600)),
+                stale_if_error_seconds=int(entry.get("stale_if_error_seconds", 86400)),
+                request_version=str(entry.get("request_version", "v1")),
             )
             self._configs[source] = cfg
             self._ordered.append(source)
@@ -82,6 +88,13 @@ class SourceRegistry:
         missing = required - set(entry.keys())
         if missing:
             raise ValueError(f"sources.yaml entry missing fields: {missing} in {entry}")
+        if int(entry["timeout"]) <= 0:
+            raise ValueError("sources.yaml timeout must be > 0")
+        for field_name in ("cache_ttl_seconds", "stale_if_error_seconds"):
+            if int(entry.get(field_name, 0)) < 0:
+                raise ValueError(f"sources.yaml {field_name} must be >= 0")
+        if not str(entry.get("request_version", "v1")).strip():
+            raise ValueError("sources.yaml request_version must be non-empty")
 
     def plan_for(self, indicator_type: IndicatorType) -> SourcePlan:
         """Return an ordered SourcePlan for the given indicator type.

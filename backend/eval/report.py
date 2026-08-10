@@ -4,11 +4,12 @@ Added 2026-07-02. This is a pure aggregation layer over eval.metrics.CaseMetrics
 per-case facts are computed once in eval.metrics; nothing here re-scores a case or
 touches the agent main chain, the DB, or the network.
 
-Four metric groups (see docs/评测指标说明.md):
+Five metric groups (see docs/评测指标说明.md):
     1. verdict   — accuracy / precision / recall / FPR / confusion matrix
     2. grounding — invalid-ref rate, grounding-fallback rate, claim counts
     3. stop      — stop_reason distribution, iteration depth
     4. cost      — latency + token totals
+    5. audit     — trace completeness and evidence-reference correctness
 
 CLI:
     uv run python -m eval.report --input eval/results/dev_system_fresh/system_XXXX.json
@@ -161,17 +162,82 @@ def aggregate_cost(cases: list[CaseMetrics]) -> dict[str, Any]:
     prompts = [float(c.prompt_tokens) for c in cases if c.prompt_tokens is not None]
     comps = [float(c.completion_tokens) for c in cases if c.completion_tokens is not None]
     queries = [float(c.query_count) for c in cases]
+    successful_evidence = [float(c.successful_evidence_count) for c in cases]
+    failed_queries = [float(c.failed_query_count) for c in cases]
+    yields = [c.evidence_yield for c in cases]
+    strategic_pivots = [float(c.strategic_pivot_count) for c in cases]
     return {
         "mean_latency_ms": _mean(lat),
         "median_latency_ms": _median(lat),
         "p95_latency_ms": _percentile(lat, 95),
         "max_latency_ms": max(lat) if lat else None,
         "mean_query_count": _mean(queries),
+        # T13 vs B1 comparison axes: evidence gained, calls that returned errors, and
+        # evidence per actual source call. These remain raw descriptive metrics; whether
+        # the extra evidence improves correctness is answered by verdict metrics.
+        "mean_successful_evidence_count": _mean(successful_evidence),
+        "mean_failed_query_count": _mean(failed_queries),
+        "mean_evidence_yield": _mean(yields),
+        "mean_strategic_pivot_count": _mean(strategic_pivots),
         "token_cases": len(toks),  # how many cases actually reported token usage
         "mean_total_tokens": _mean(toks),
         "sum_total_tokens": int(sum(toks)) if toks else None,
         "mean_prompt_tokens": _mean(prompts),
         "mean_completion_tokens": _mean(comps),
+    }
+
+
+def aggregate_source_reliability(cases: list[CaseMetrics]) -> dict[str, Any]:
+    """Aggregate explicit external-source outcomes without folding outages into negatives."""
+    attempts = sum(case.source_attempt_count for case in cases)
+    live = sum(case.live_success_count for case in cases)
+    fresh_cache = sum(case.fresh_cache_count for case in cases)
+    stale = sum(case.stale_cache_count for case in cases)
+    unavailable = sum(case.unavailable_attempt_count for case in cases)
+    source_latencies = [
+        case.mean_source_latency_ms
+        for case in cases
+        if case.mean_source_latency_ms is not None
+    ]
+    return {
+        "attempt_count": attempts,
+        "live_success_count": live,
+        "fresh_cache_count": fresh_cache,
+        "stale_fallback_count": stale,
+        "unavailable_attempt_count": unavailable,
+        "retry_recovery_count": sum(case.retry_recovery_count for case in cases),
+        "answer_rate": (live + fresh_cache) / attempts if attempts else None,
+        "degraded_rate": stale / attempts if attempts else None,
+        "unavailable_rate": unavailable / attempts if attempts else None,
+        "mean_source_latency_ms": _mean(source_latencies),
+    }
+
+
+# ---------------------------------------------------------------------------
+# group 5: formal auditability / observability
+# ---------------------------------------------------------------------------
+def aggregate_auditability(cases: list[CaseMetrics]) -> dict[str, Any]:
+    measured = [case for case in cases if case.audit_complete is not None]
+    scores = [case.audit_score for case in measured if case.audit_score is not None]
+    check_names = sorted({name for case in measured for name in case.audit_checks})
+    check_pass_rates = {
+        name: (
+            sum(1 for case in measured if case.audit_checks.get(name) is True)
+            / sum(1 for case in measured if name in case.audit_checks)
+        )
+        for name in check_names
+        if any(name in case.audit_checks for case in measured)
+    }
+    return {
+        "measured_case_count": len(measured),
+        "complete_case_count": sum(case.audit_complete is True for case in measured),
+        "complete_rate": (
+            sum(case.audit_complete is True for case in measured) / len(measured)
+            if measured else None
+        ),
+        "mean_audit_score": _mean([float(score) for score in scores]),
+        "total_broken_links": sum(case.audit_issue_count or 0 for case in measured),
+        "check_pass_rates": check_pass_rates,
     }
 
 
@@ -190,6 +256,7 @@ def build_report(
         "runner": runner,
         "dataset_path": dataset_path,
         "case_count": len(cases),
+        "splits": sorted({c.split for c in cases}),
         "pipeline_success_rate": (
             sum(1 for c in cases if c.pipeline_success) / len(cases) if cases else None
         ),
@@ -197,6 +264,8 @@ def build_report(
         "grounding_metrics": aggregate_grounding(cases),
         "stop_metrics": aggregate_stop(cases),
         "cost_metrics": aggregate_cost(cases),
+        "source_reliability_metrics": aggregate_source_reliability(cases),
+        "auditability_metrics": aggregate_auditability(cases),
         "errors": errors,
     }
 
@@ -233,16 +302,24 @@ def render_markdown(report: dict[str, Any]) -> str:
     g = report["grounding_metrics"]
     s = report["stop_metrics"]
     c = report["cost_metrics"]
+    a = report["auditability_metrics"]
     lines: list[str] = []
     lines.append("# Eval Report")
     lines.append("")
-    lines.append("> dev-set, NOT holdout. `unknown` gold is excluded from verdict metrics.")
+    splits = report.get("splits", ["unknown"])
+    if splits == ["holdout"]:
+        lines.append("> independent holdout run. `unknown` gold is excluded from verdict metrics.")
+    elif "dev" in splits:
+        lines.append("> development-set run, NOT holdout. `unknown` gold is excluded from verdict metrics.")
+    else:
+        lines.append("> split provenance: " + ", ".join(str(item) for item in splits) + ".")
     lines.append("> b0/b1 do not emit verdicts. If pipeline_success_rate < 100%, read errors first.")
     lines.append("")
     lines.append("## Run Metadata")
     lines.append(f"- runner: `{report['runner']}`")
     lines.append(f"- dataset: `{report['dataset_path']}`")
     lines.append(f"- case_count: {report['case_count']}")
+    lines.append(f"- splits: {', '.join(str(item) for item in splits)}")
     lines.append(f"- pipeline_success_rate: {_fmt(report['pipeline_success_rate'])}")
     lines.append("")
     lines.append("## Verdict Metrics")
@@ -289,6 +366,16 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- mean_total_tokens: {_fmt(c['mean_total_tokens'])} "
                  f"(prompt {_fmt(c['mean_prompt_tokens'])}, completion {_fmt(c['mean_completion_tokens'])})")
     lines.append(f"- sum_total_tokens: {_fmt(c['sum_total_tokens'])}")
+    lines.append("")
+    lines.append("## Formal Auditability & Observability")
+    if a["measured_case_count"] == 0:
+        lines.append("- not applicable to this runner")
+    else:
+        lines.append(f"- measured_case_count: {a['measured_case_count']}")
+        lines.append(f"- **complete_rate: {_fmt(a['complete_rate'])}**")
+        lines.append(f"- mean_audit_score: {_fmt(a['mean_audit_score'])}")
+        lines.append(f"- total_broken_links: {a['total_broken_links']}")
+        lines.append(f"- check_pass_rates: {a['check_pass_rates']}")
     lines.append("")
     lines.append("## Error Summary")
     if report["errors"]:

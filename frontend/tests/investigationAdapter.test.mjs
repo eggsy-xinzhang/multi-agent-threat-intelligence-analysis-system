@@ -145,6 +145,58 @@ test('adapter keeps malformed log detail readable and handles null report/scalar
   assert.equal(investigation.sourceGroups.find(group => group.source === 'dns')?.status, 'failed')
 })
 
+test('adapter distinguishes no records, cache hits, and stale-cache degradation', () => {
+  const reliability = (status, availability, fromCache, stale = false) => ({
+    status,
+    availability,
+    target: 'example.com',
+    from_cache: fromCache,
+    cache_stale: stale,
+    attempts: fromCache && !stale ? 0 : 1,
+    timeout_seconds: 5,
+    error_kind: stale ? 'timeout' : null,
+    detail: stale ? 'live timeout' : null,
+  })
+  const investigation = adaptInvestigationResult({
+    ...baseResult,
+    evidence: [
+      evidence({
+        id: 'ev-dns',
+        source: 'dns',
+        normalized: {
+          record_status: 'no_records',
+          _reliability: reliability('no_records', 'available', false),
+        },
+      }),
+      evidence({
+        id: 'ev-whois',
+        source: 'whois',
+        normalized: {
+          record_status: 'records_found',
+          _reliability: reliability('records_found', 'available', true),
+        },
+      }),
+      evidence({
+        id: 'ev-otx',
+        source: 'otx',
+        normalized: {
+          record_status: 'records_found',
+          _reliability: reliability('records_found', 'degraded', true, true),
+        },
+      }),
+    ],
+    logs: [
+      log({ id: 'l-dns', component: 'dns' }),
+      log({ id: 'l-whois', component: 'whois' }),
+      log({ id: 'l-otx', component: 'otx' }),
+    ],
+  })
+
+  assert.equal(investigation.sourceGroups.find(group => group.source === 'dns')?.status, 'no_records')
+  assert.equal(investigation.sourceGroups.find(group => group.source === 'whois')?.status, 'cached')
+  assert.equal(investigation.sourceGroups.find(group => group.source === 'otx')?.status, 'degraded')
+})
+
 test('adapter falls back to report scalar fields when top-level scalar mirrors are null', () => {
   const investigation = adaptInvestigationResult({
     ...baseResult,

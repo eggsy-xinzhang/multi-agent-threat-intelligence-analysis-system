@@ -18,8 +18,16 @@ from app.agents.orchestrator import (
 )
 from app.agents.reasoning import _validate_reasoning_output, make_reasoning_node
 from app.agents.state import OrchestratorPhase, SupervisorState, make_initial_state
-from app.core.config import AppConfig, LLMConfig, LoggingConfig, ReasoningConfig, get_config
+from app.core.config import (
+    AppConfig,
+    ExecutionBudgetConfig,
+    LLMConfig,
+    LoggingConfig,
+    ReasoningConfig,
+    get_config,
+)
 from app.models import Evidence, IndicatorType, Source
+from app.osint.reliability import strict_replay
 from app.osint.registry import SourceConfig, SourcePlan, SourceRegistry
 
 
@@ -188,14 +196,17 @@ class TestOrchestrator:
     def test_orchestrator_actions_are_investigation_level(self, tmp_db_store):
         # Run all three entry phases and collect every logged action.
         allowed = {"plan", "route_guard", "stop", "report_finalized",
-                   "strategic_pivot_planned", "llm_metadata", "plan_fallback"}
+                   "strategic_pivot_planned", "llm_context", "llm_metadata", "plan_fallback",
+                   "iocs_extracted"}
         node = make_orchestrator_node(tmp_db_store)
 
         node(_base_state())
         node(_state(phase=OrchestratorPhase.after_executor.value))
         node(_state(phase=OrchestratorPhase.after_reasoning.value))
 
-        logs = tmp_db_store.get_logs("i1")
+        all_logs = tmp_db_store.get_logs("i1")
+        assert any(log.component == "input" and log.action == "iocs_extracted" for log in all_logs)
+        logs = [log for log in all_logs if log.component == "orchestrator"]
         actions = {log.action for log in logs}
         assert actions.issubset(allowed), f"Unexpected actions: {actions - allowed}"
         for log in logs:
@@ -221,6 +232,18 @@ class TestOrchestrator:
         ))
         assert result["stop_reason"] == "max_iterations"
         assert result["phase"] == OrchestratorPhase.terminal.value
+
+    def test_final_executor_round_is_reasoned_before_budget_stop(self, tmp_db_store):
+        # The cap bounds ACT calls, not analysis. Evidence from the last allowed Executor
+        # round must reach Reasoning before the report is finalized.
+        result = make_orchestrator_node(tmp_db_store)(_state(
+            phase=OrchestratorPhase.after_executor.value,
+            iteration=2,  # incremented to max_iterations=3 in the handler
+            report_fresh=True,
+        ))
+        assert result["iteration"] == 3
+        assert result["phase"] == OrchestratorPhase.to_reasoning.value
+        assert result["stop_reason"] is None
 
     def test_end_with_none_verdict_is_uncertain_no_assert(self, tmp_db_store):
         # Ending with verdict=None degrades to status=uncertain via resolve_terminal_status,
@@ -265,18 +288,27 @@ class TestOrchestratorLLMPlanner:
     def test_planner_end_when_report_fresh_is_llm_stop(self, monkeypatch, tmp_db_store):
         self._pin_llm(monkeypatch)
         self._patch_plan(monkeypatch, {
-            "next": "end", "subgoal": None, "plan_reason": "two sources agree"})
+            "next": "end", "subgoal": None, "plan_reason": "two sources agree",
+            "evidence_refs": []})
         result = make_orchestrator_node(tmp_db_store)(_state(
             phase=OrchestratorPhase.after_reasoning.value, iteration=1, verdict="malicious",
         ))
         assert result["stop_reason"] == "llm_stop"
         assert result["status"] == "completed"
+        context_logs = [
+            log for log in tmp_db_store.get_logs("i1")
+            if log.component == "orchestrator" and log.action == "llm_context"
+        ]
+        assert len(context_logs) == 1
+        context_detail = json.loads(context_logs[0].detail)
+        assert context_detail["call"] == "plan"
+        assert context_detail["grounding_complete"] is True
 
     def test_planner_executor_route_loops_with_whitelisted_sources(self, monkeypatch, tmp_db_store):
         self._pin_llm(monkeypatch)
         self._patch_plan(monkeypatch, {
             "next": "executor", "subgoal": {"sources": ["whois", "shodan"]},
-            "plan_reason": "need whois"})
+            "plan_reason": "need whois", "evidence_refs": []})
         result = make_orchestrator_node(tmp_db_store)(_state(
             phase=OrchestratorPhase.after_reasoning.value, iteration=1,
             available_source_names=["whois"],   # shodan not available -> dropped
@@ -289,7 +321,8 @@ class TestOrchestratorLLMPlanner:
         # reasoning so the saved report reflects the latest evidence.
         self._pin_llm(monkeypatch)
         self._patch_plan(monkeypatch, {
-            "next": "end", "subgoal": None, "plan_reason": "looks done"})
+            "next": "end", "subgoal": None, "plan_reason": "looks done",
+            "evidence_refs": []})
         result = make_orchestrator_node(tmp_db_store)(_state(
             phase=OrchestratorPhase.after_executor.value, iteration=0,
         ))
@@ -300,7 +333,8 @@ class TestOrchestratorLLMPlanner:
         # avoid re-reasoning the same evidence.
         self._pin_llm(monkeypatch)
         self._patch_plan(monkeypatch, {
-            "next": "reasoning", "subgoal": None, "plan_reason": "reassess"})
+            "next": "reasoning", "subgoal": None, "plan_reason": "reassess",
+            "evidence_refs": []})
         result = make_orchestrator_node(tmp_db_store)(_state(
             phase=OrchestratorPhase.after_reasoning.value, iteration=1, verdict="benign",
         ))
@@ -310,7 +344,8 @@ class TestOrchestratorLLMPlanner:
     def test_invalid_plan_schema_falls_back_to_rule(self, monkeypatch, tmp_db_store):
         self._pin_llm(monkeypatch)
         self._patch_plan(monkeypatch, {
-            "next": "sideways", "subgoal": None, "plan_reason": "bad route"})
+            "next": "sideways", "subgoal": None, "plan_reason": "bad route",
+            "evidence_refs": []})
         result = make_orchestrator_node(tmp_db_store)(_state(
             phase=OrchestratorPhase.after_reasoning.value, iteration=1, gaps=[],
         ))
@@ -319,6 +354,44 @@ class TestOrchestratorLLMPlanner:
         assert any(
             l.action == "plan_fallback" for l in tmp_db_store.get_logs("i1")
         )
+
+    def test_planner_can_choose_only_a_pending_strategic_pivot(
+        self, monkeypatch, tmp_db_store
+    ):
+        from app.core.config import PivotConfig
+
+        pivot_cfg = PivotConfig(
+            enabled=True,
+            allowed_relations=frozenset({"same_otx_pulse"}),
+            max_entities_per_attribute=10,
+            max_depth=1,
+            max_breadth=3,
+            max_total=5,
+            exclude_shared_infra=True,
+        )
+        monkeypatch.setattr(
+            "app.agents.orchestrator.get_config",
+            lambda: dataclasses.replace(_reasoning_cfg(mode="llm"), pivot=pivot_cfg),
+        )
+        self._patch_plan(monkeypatch, {
+            "next": "executor",
+            "subgoal": {
+                "scope": "strategic_pivot", "target": "9.9.9.9", "target_type": "ip",
+            },
+            "plan_reason": "selective campaign lead",
+            "evidence_refs": [],
+        })
+        result = make_orchestrator_node(tmp_db_store)(_state(
+            phase=OrchestratorPhase.after_reasoning.value,
+            iteration=1,
+            pivot_candidates=[{
+                "relation": "same_otx_pulse", "candidate_value": "9.9.9.9",
+                "candidate_type": "ip", "source": "otx", "group_size": 2,
+                "context": {},
+            }],
+        ))
+        assert result["current_subgoal"]["scope"] == "strategic_pivot"
+        assert result["strategic_pivot_history"][0]["target"] == "9.9.9.9"
 
 
 class TestResolveTerminalStatus:
@@ -404,8 +477,7 @@ class TestOrchestratorT8:
 
 
 class TestOrchestratorT11:
-    """L4 T11: pivot harness filter wired into Orchestrator — planning only, purely
-    additive (must never change which gate fires or any existing control flow)."""
+    """L4 T11/T13: filtered strategic leads are queued and actually dispatched."""
 
     def _state_with_candidates(self, **overrides) -> SupervisorState:
         base = dict(
@@ -436,42 +508,72 @@ class TestOrchestratorT11:
             pivot=dataclasses.replace(base_pivot, **pivot_overrides),
         )
 
-    def test_pivot_plan_populated_and_logged_when_enabled(self, tmp_db_store, monkeypatch):
+    def test_pivot_is_dispatched_and_audited_when_enabled(self, tmp_db_store, monkeypatch):
         monkeypatch.setattr("app.agents.orchestrator.get_config", lambda: self._enabled_cfg())
 
         result = make_orchestrator_node(tmp_db_store)(self._state_with_candidates())
 
-        # Reviewer P1-3: pivot_plan must contain subgoal dicts (target/target_type/scope),
-        # NOT raw candidate dicts (candidate_value/relation/group_size).
-        assert result["pivot_plan"]
-        subgoal = result["pivot_plan"][0]
+        assert result["phase"] == OrchestratorPhase.to_executor.value
+        subgoal = result["current_subgoal"]
+        assert subgoal is not None
         assert subgoal["target"] == "9.9.9.9"
         assert subgoal["target_type"] == "ip"
         assert subgoal["scope"] == "strategic_pivot"
         assert subgoal["pivot_relation"] == "same_otx_pulse"
-        assert "candidate_value" not in subgoal  # raw candidate field must NOT be present
+        assert subgoal["derived_from"] == "example.com"
+        assert subgoal["pivot_depth"] == 1
+        assert result["pivot_plan"] == []
+        assert result["strategic_pivot_history"][0]["status"] == "dispatched"
         logs = tmp_db_store.get_logs(result["investigation_id"])
         assert any(l.action == "strategic_pivot_planned" for l in logs)
+        assert any(l.action == "strategic_pivot_dispatched" for l in logs)
 
-    def test_pivot_plan_empty_and_not_computed_when_disabled(self, tmp_db_store):
+    def test_orchestrator_stops_before_dispatch_when_tool_budget_is_exhausted(
+        self, monkeypatch, tmp_db_store
+    ):
+        cfg = dataclasses.replace(
+            _reasoning_cfg(mode="rule"),
+            execution_budget=ExecutionBudgetConfig(
+                max_tool_calls_per_round=1,
+                max_total_tool_calls=1,
+            ),
+        )
+        monkeypatch.setattr("app.agents.orchestrator.get_config", lambda: cfg)
+        result = make_orchestrator_node(tmp_db_store)(_state(
+            phase=OrchestratorPhase.after_reasoning.value,
+            tool_calls_used=1,
+            verdict="unknown",
+        ))
+        assert result["phase"] == OrchestratorPhase.terminal.value
+        assert result["stop_reason"] == "source_exhausted"
+
+    def test_pivot_plan_empty_and_not_computed_when_disabled(
+        self, tmp_db_store, monkeypatch
+    ):
         # Reviewer P1-2: enabled=False must set pivot_plan=[] WITHOUT running the filter
         # computation. The harness is "not invoked," not just "silent." Even if
         # pivot_candidates is non-empty (somehow injected), the plan must stay empty.
+        monkeypatch.setattr(
+            "app.agents.orchestrator.get_config",
+            lambda: self._enabled_cfg(enabled=False),
+        )
         result = make_orchestrator_node(tmp_db_store)(self._state_with_candidates())
         assert result["pivot_plan"] == []  # NOT just "no log" — must be []
         logs = tmp_db_store.get_logs(result["investigation_id"])
         assert not any(l.action == "strategic_pivot_planned" for l in logs)
 
-    def test_pivot_planning_does_not_change_stop_reason(self, tmp_db_store, monkeypatch):
-        # Purely additive: the SAME state with vs without pivot_candidates must reach the
-        # SAME stop_reason — T11 must never influence the existing gate cascade.
+    def test_pivot_never_dispatches_past_executor_budget(self, tmp_db_store, monkeypatch):
         monkeypatch.setattr("app.agents.orchestrator.get_config", lambda: self._enabled_cfg())
 
-        with_candidates = make_orchestrator_node(tmp_db_store)(self._state_with_candidates())
-        without_candidates = make_orchestrator_node(tmp_db_store)(
-            self._state_with_candidates(pivot_candidates=[])
+        result = make_orchestrator_node(tmp_db_store)(
+            self._state_with_candidates(iteration=3)
         )
-        assert with_candidates["stop_reason"] == without_candidates["stop_reason"]
+        assert result["stop_reason"] == "max_iterations"
+        assert result["strategic_pivot_history"] == []
+        assert not any(
+            l.action == "strategic_pivot_dispatched"
+            for l in tmp_db_store.get_logs(result["investigation_id"])
+        )
 
     def test_no_surviving_candidates_no_log(self, tmp_db_store, monkeypatch):
         # group_size=2 in the fixture > max_entities_per_attribute=1 -> excluded by gate 1
@@ -484,6 +586,44 @@ class TestOrchestratorT11:
         assert result["pivot_plan"] == []
         logs = tmp_db_store.get_logs(result["investigation_id"])
         assert not any(l.action == "strategic_pivot_planned" for l in logs)
+
+    def test_history_dedup_blocks_cosmetic_target_variant(self, tmp_db_store, monkeypatch):
+        monkeypatch.setattr("app.agents.orchestrator.get_config", lambda: self._enabled_cfg())
+        result = make_orchestrator_node(tmp_db_store)(self._state_with_candidates(
+            pivot_candidates=[
+                {"relation": "same_otx_pulse", "candidate_value": "EXAMPLE.com.",
+                 "candidate_type": "domain", "source": "otx", "group_size": 1,
+                 "context": {}},
+            ],
+        ))
+        assert result["phase"] == OrchestratorPhase.terminal.value
+        assert result["strategic_pivot_history"] == []
+
+    def test_duplicate_raw_candidate_does_not_hide_next_candidate(
+        self, tmp_db_store, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "app.agents.orchestrator.get_config",
+            lambda: self._enabled_cfg(max_total=3),
+        )
+        existing = {
+            "target": "9.9.9.9", "target_type": "ip", "scope": "strategic_pivot",
+            "pivot_relation": "same_otx_pulse", "pivot_source": "otx",
+            "derived_from": "example.com", "pivot_depth": 1,
+        }
+        result = make_orchestrator_node(tmp_db_store)(self._state_with_candidates(
+            pivot_plan=[existing],
+            pivot_candidates=[
+                {"relation": "same_otx_pulse", "candidate_value": "9.9.9.9",
+                 "candidate_type": "ip", "source": "otx", "group_size": 1,
+                 "context": {}},
+                {"relation": "same_otx_pulse", "candidate_value": "8.8.8.8",
+                 "candidate_type": "ip", "source": "otx", "group_size": 2,
+                 "context": {}},
+            ],
+        ))
+        assert result["current_subgoal"]["target"] == "9.9.9.9"
+        assert [item["target"] for item in result["pivot_plan"]] == ["8.8.8.8"]
 
 
 class TestOrchestratorT85:
@@ -579,7 +719,7 @@ class TestOrchestratorT85:
         report = tmp_db_store.get_report(result["investigation_id"])
         assert report is not None
         assert report.uncertainty_reason is None
-        assert report.successful_sources == []
+        assert report.successful_sources == ["abuseipdb"]
         assert report.failed_sources == []
         assert report.missing_capabilities == []
 
@@ -611,6 +751,68 @@ def _url_state() -> SupervisorState:
 
 
 class TestExecutor:
+
+    def test_executor_enforces_round_and_total_tool_call_budget(
+        self, monkeypatch, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        cfg = dataclasses.replace(
+            _reasoning_cfg(),
+            execution_budget=ExecutionBudgetConfig(
+                max_tool_calls_per_round=1,
+                max_total_tool_calls=1,
+            ),
+        )
+        monkeypatch.setattr("app.agents.executor.get_config", lambda: cfg)
+        result = make_executor_node(tmp_db_store, mock_registry)(_domain_state())
+
+        assert result["tool_calls_used"] == 1
+        logs = tmp_db_store.get_logs(INV_ID)
+        budget_skips = [
+            json.loads(log.detail)
+            for log in logs
+            if log.action == "skipped"
+            and json.loads(log.detail).get("skip_reason") == "budget_exhausted"
+        ]
+        assert budget_skips
+        completed = next(log for log in logs if log.action == "execution_completed")
+        assert json.loads(completed.detail)["tool_calls_remaining_total"] == 0
+
+    def test_executor_rejects_exhausted_iteration_budget_before_tool_call(
+        self, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        from app.agents.executor import ExecutionContractError
+
+        state = _domain_state()
+        state["iteration"] = state["max_iterations"]
+        with pytest.raises(ExecutionContractError, match="budget is exhausted"):
+            make_executor_node(tmp_db_store, mock_registry)(state)
+        assert tmp_db_store.get_evidence(INV_ID) == []
+
+    def test_executor_rejects_enrich_target_outside_subgoal_scope(
+        self, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        from app.agents.executor import ExecutionContractError
+
+        state = _domain_state()
+        assert state["current_subgoal"] is not None
+        state["current_subgoal"]["target"] = "other.example"
+        with pytest.raises(ExecutionContractError, match="primary investigation"):
+            make_executor_node(tmp_db_store, mock_registry)(state)
+
+    def test_executor_persists_execution_contract_and_completion_manifest(
+        self, tmp_db_store, mock_registry, mock_fetchers
+    ):
+        make_executor_node(tmp_db_store, mock_registry)(_domain_state())
+        logs = tmp_db_store.get_logs(INV_ID)
+        contract = next(log for log in logs if log.action == "execution_contract")
+        completed = next(log for log in logs if log.action == "execution_completed")
+
+        contract_detail = json.loads(contract.detail)
+        completed_detail = json.loads(completed.detail)
+        assert contract_detail["subgoal"]["target"] == "example.com"
+        assert contract_detail["budget"]["remaining_iterations"] == 3
+        assert completed_detail["evidence_ids"]
+        assert completed_detail["budget_remaining_after_round"] == 2
 
     def test_executor_self_selects_and_queries(self, tmp_db_store, mock_registry, mock_fetchers):
         node = make_executor_node(tmp_db_store, mock_registry)
@@ -769,6 +971,44 @@ class TestExecutor:
         logs = tmp_db_store.get_logs(INV_ID)
         skipped = [l for l in logs if l.action == "skipped" and l.component == "virustotal"][0]
         assert json.loads(skipped.detail)["skip_reason"] == "no_key"
+
+    def test_strict_replay_uses_keyed_snapshot_without_live_key(
+        self, tmp_db_store, mock_fetchers, monkeypatch
+    ):
+        monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+        reg = _registry_with([
+            _src("dns"),
+            _src("virustotal", requires_key=True, api_key_env="VIRUSTOTAL_API_KEY"),
+        ])
+        cached = Evidence(
+            investigation_id="capture",
+            source=Source.virustotal,
+            normalized={
+                "record_status": "records_found",
+                "signal": {
+                    "source_score": 0.0,
+                    "source_verdict": "unknown",
+                    "signal_time": None,
+                    "categories": [],
+                },
+            },
+        )
+        tmp_db_store.save_cached_response(Source.virustotal, "1.2.3.4", cached, 3600)
+        mock_fetchers[Source.virustotal] = object()
+        node = make_executor_node(tmp_db_store, reg)
+        with strict_replay():
+            result = node(_ip_state())
+        assert any(
+            item["source"] == "virustotal"
+            and item["normalized"]["_reliability"]["from_cache"] is True
+            for item in result["evidence_summaries"]
+        )
+        assert not any(
+            log.component == "virustotal"
+            and log.action == "skipped"
+            and json.loads(log.detail).get("skip_reason") == "no_key"
+            for log in tmp_db_store.get_logs(INV_ID)
+        )
 
     def test_skip_log_no_fetcher_has_structured_skip_reason(
         self, tmp_db_store, mock_fetchers
@@ -1474,12 +1714,13 @@ class TestExecutorT12:
         reg = _registry_with([_src("abuseipdb", requires_key=False)])
         node = make_executor_node(tmp_db_store, reg)
 
-        state = make_initial_state("9.9.9.9", IndicatorType.ip, "t12-inv", 3)
+        state = make_initial_state("1.2.3.4", IndicatorType.ip, "t12-inv", 3)
         # Simulate a strategic_pivot subgoal (what T11's build_pivot_subgoal would create)
         state["current_subgoal"] = {
             "target": "9.9.9.9", "target_type": "ip",
             "scope": "strategic_pivot",
             "pivot_relation": "same_otx_pulse", "pivot_source": "otx",
+            "derived_from": "1.2.3.4", "pivot_depth": 1,
         }
         state["phase"] = OrchestratorPhase.after_executor.value
 
@@ -1490,6 +1731,46 @@ class TestExecutorT12:
             assert s["pivot_scope"] == "strategic", (
                 f"strategic_pivot subgoal must stamp pivot_scope='strategic', got {s['pivot_scope']!r}"
             )
+            assert s["derived_from"] == "1.2.3.4"
+        persisted = tmp_db_store.get_evidence("t12-inv")
+        assert persisted[0].derived_from == "1.2.3.4"
+
+    def test_strategic_domain_does_not_fan_out_or_extract_recursive_leads(
+        self, tmp_db_store, monkeypatch
+    ):
+        class _FakeDns:
+            def fetch(self, indicator: str, investigation_id: str) -> Evidence:
+                return Evidence(
+                    investigation_id=investigation_id,
+                    source=Source.dns,
+                    raw_data={"recursive_candidate_bait": True},
+                    normalized={
+                        "a_records": ["8.8.8.8"],
+                        "signal": {
+                            "source_score": None, "source_verdict": "unknown",
+                            "signal_time": None, "categories": [],
+                        },
+                    },
+                )
+
+        monkeypatch.setattr("app.agents.executor.FETCHERS", {Source.dns: _FakeDns()})
+        node = make_executor_node(tmp_db_store, _registry_with([_src("dns")]))
+        state = make_initial_state("origin.example", IndicatorType.domain, "t13-depth", 4)
+        state["available_source_names"] = ["whois"]
+        state["current_subgoal"] = {
+            "target": "lead.example", "target_type": "domain",
+            "scope": "strategic_pivot", "pivot_relation": "same_otx_pulse",
+            "pivot_source": "otx", "derived_from": "origin.example", "pivot_depth": 1,
+        }
+
+        result = node(state)
+
+        assert result["pivot_candidates"] == []
+        assert result["pivot_done"] is False
+        assert result["available_source_names"] == ["whois"]
+        assert not any(
+            log.action == "local_pivot" for log in tmp_db_store.get_logs("t13-depth")
+        )
 
     def test_enrich_subgoal_leaves_pivot_scope_none(self, tmp_db_store, monkeypatch):
         class _FakeAbuseIPDB:
@@ -1912,7 +2193,9 @@ class TestReasoning:
         ]
         assert len(metrics_logs) == 1
         detail = json.loads(metrics_logs[0].detail)
-        assert set(detail) == {"iteration", "confidence", "verdict", "risk_score", "evidence_count"}
+        assert {
+            "iteration", "confidence", "verdict", "risk_score", "evidence_count"
+        } <= set(detail)
         assert detail["iteration"] == state["iteration"]
         assert detail["confidence"] == result["confidence"]
         assert detail["verdict"] == result["verdict"]
@@ -2034,6 +2317,7 @@ class TestReasoning:
                 "gaps": ["WHOIS unavailable"],
                 "rationale": "WHOIS failed; DNS exists.",
                 "recommended_actions": ["Retry WHOIS to confirm ownership"],
+                "evidence_refs": [],
             }),
         )
         state = _r_state(
@@ -2164,6 +2448,7 @@ class TestReasoning:
             lambda msgs, config=None: self._fake_llm_result({
                 "gaps": [], "rationale": "sufficient evidence.",
                 "recommended_actions": [],
+                "evidence_refs": [],
             }),
         )
         make_reasoning_node(tmp_db_store)(_two_successful())
@@ -2177,6 +2462,13 @@ class TestReasoning:
         detail = _json.loads(meta_logs[0].detail)
         assert detail["model"] == "fake-model"
         assert "latency_ms" in detail
+        context_logs = [
+            log for log in tmp_db_store.get_logs(R_INV_ID)
+            if log.component == "reasoning" and log.action == "llm_context"
+        ]
+        assert [json.loads(log.detail)["call"] for log in context_logs] == [
+            "assess", "claims"
+        ]
 
     def test_reasoning_llm_success_preserves_llm_rationale_when_no_gaps(
         self, monkeypatch, tmp_db_store
@@ -2189,6 +2481,7 @@ class TestReasoning:
             lambda msgs, config=None: self._fake_llm_result({
                 "gaps": [], "rationale": llm_rationale,
                 "recommended_actions": [],
+                "evidence_refs": [],
             }),
         )
         result = make_reasoning_node(tmp_db_store)(_two_successful())
@@ -2212,6 +2505,7 @@ class TestReasoning:
             "app.agents.reasoning.complete_json",
             lambda msgs, config=None: self._fake_llm_result({
                 "gaps": [], "rationale": "ok", "recommended_actions": [],
+                "evidence_refs": [],
             }),
         )
         boom = lambda *a, **kw: (_ for _ in ()).throw(
@@ -2233,22 +2527,26 @@ class TestValidateReasoningOutput:
     fields are rejected (they belong to the Orchestrator planner or deterministic scorer)."""
 
     def test_accepts_valid_output(self):
-        gaps, rat, actions = _validate_reasoning_output({
+        gaps, rat, actions, refs = _validate_reasoning_output({
             "gaps": ["WHOIS unavailable"],
             "rationale": "DNS ok, WHOIS failed.",
             "recommended_actions": ["Monitor this host"],
+            "evidence_refs": [],
         })
         assert gaps == ["WHOIS unavailable"]
         assert "WHOIS" in rat
         assert actions == ["Monitor this host"]
+        assert refs == []
 
     def test_accepts_empty_lists(self):
-        gaps, rat, actions = _validate_reasoning_output({
+        gaps, rat, actions, refs = _validate_reasoning_output({
             "gaps": [], "rationale": "all good", "recommended_actions": [],
+            "evidence_refs": [],
         })
         assert gaps == []
         assert rat == "all good"
         assert actions == []
+        assert refs == []
 
     def test_rejects_extra_next_actions(self):
         with pytest.raises(ValueError, match="unsupported fields"):
@@ -2468,6 +2766,7 @@ class TestReasoningT3:
                 # First call = assess call → valid analyst output
                 return TestReasoningT3._fake_llm({
                     "gaps": [], "rationale": "ok", "recommended_actions": [],
+                    "evidence_refs": [],
                 })
             # Second call = claims call → valid shape but ghost evidence_id
             return TestReasoningT3._fake_llm({
@@ -2505,6 +2804,7 @@ class TestReasoningT3:
             if call_n["n"] == 1:
                 return TestReasoningT3._fake_llm({
                     "gaps": [], "rationale": "assess rationale", "recommended_actions": [],
+                    "evidence_refs": [],
                 })
             return TestReasoningT3._fake_llm({
                 "claims": [],   # empty — no claims to ground
@@ -2603,7 +2903,7 @@ class TestOrchestratorT4:
     def test_orchestrator_log_actions_are_investigation_level(self, tmp_db_store):
         make_orchestrator_node(tmp_db_store)(_after_reasoning_state())
         known = {"plan", "route_guard", "stop", "report_finalized",
-                 "strategic_pivot_planned", "llm_metadata", "plan_fallback"}
+                 "strategic_pivot_planned", "llm_context", "llm_metadata", "plan_fallback"}
         orch_actions = {
             l.action for l in tmp_db_store.get_logs(R_INV_ID)
             if l.component == "orchestrator"

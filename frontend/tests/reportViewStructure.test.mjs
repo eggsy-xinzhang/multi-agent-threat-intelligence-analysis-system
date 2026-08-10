@@ -12,10 +12,17 @@ test('report view includes all Task 6 sections', () => {
     'risk-breakdown',
     'recommendations-list',
     'gaps-list',
+    'audit-summary',
   ]
 
   for (const marker of requiredMarkers) {
     assert.match(appSource, new RegExp(marker), `missing ${marker}`)
+  }
+})
+
+test('formal audit view exposes applicability and semantic-review status', () => {
+  for (const field of ['report.checks', 'check.applicable', 'report.semantic_grounding_status']) {
+    assert.match(appSource, new RegExp(field.replace('.', '\\.')), `missing ${field}`)
   }
 })
 

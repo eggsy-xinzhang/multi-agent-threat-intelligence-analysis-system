@@ -546,6 +546,25 @@ def test_early_stop_errored_source_excluded():
     assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
 
 
+def test_stale_cache_cannot_score_raise_confidence_or_trigger_early_stop():
+    summaries = [
+        _vc_summary("e1", source="abuseipdb", source_score=0.9),
+        _vc_summary("e2", source="virustotal", source_score=0.9),
+    ]
+    for summary in summaries:
+        summary["normalized"]["_reliability"] = {
+            "availability": "degraded",
+            "cache_stale": True,
+        }
+
+    score, factors = compute_risk_score(summaries, 1.0, _CFG)
+
+    assert score == pytest.approx(0.0)
+    assert compute_confidence(summaries, 1.0, _CFG) == pytest.approx(0.0)
+    assert early_stop_sufficient(summaries, _CFG, _ES_CFG) is False
+    assert all(not factor.evidence_refs for factor in factors)
+
+
 def test_early_stop_context_source_never_counts():
     summaries = [
         _ctx_summary("e1", source="dns"),

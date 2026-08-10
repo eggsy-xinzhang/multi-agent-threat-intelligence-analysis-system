@@ -11,6 +11,7 @@ import type {
   SourceGroup,
   SourceSignal,
   SourceSignalVerdict,
+  SourceReliabilityMeta,
   SourceStatusForUi,
   SkipReason,
 } from '../types'
@@ -57,11 +58,15 @@ export function adaptInvestigationResult(result: InvestigationResult): Investiga
     evidenceItems,
     agentLogs,
     sourceGroups: buildSourceGroups(evidenceItems, agentLogs),
+    extractedIocs: result.extracted_iocs ?? [],
+    rawAlert: result.raw_alert ?? null,
+    alertContext: result.alert_context ?? null,
   }
 }
 
 export function adaptEvidence(evidence: Evidence): EvidenceItem {
   const sourceSignal = readSourceSignal(evidence.normalized)
+  const reliability = readSourceReliability(evidence.normalized)
 
   return {
     ...evidence,
@@ -71,6 +76,7 @@ export function adaptEvidence(evidence: Evidence): EvidenceItem {
     fetchedAt: evidence.fetched_at,
     sourceSignal,
     sourceSignalVerdict: sourceSignal?.source_verdict ?? null,
+    reliability,
   }
 }
 
@@ -146,8 +152,19 @@ function deriveSourceStatus(
     return 'skipped'
   }
 
+  if (evidence.some(item => item.reliability?.availability === 'degraded')) {
+    return 'degraded'
+  }
+
   if (evidence.some(item => item.error) || logs.some(log => log.action === 'failed')) {
     return 'failed'
+  }
+
+  if (
+    evidence.length > 0 &&
+    evidence.every(item => item.reliability?.status === 'no_records')
+  ) {
+    return 'no_records'
   }
 
   if (
@@ -160,6 +177,10 @@ function deriveSourceStatus(
     return 'flagged'
   }
 
+  if (evidence.some(item => item.reliability?.from_cache)) {
+    return 'cached'
+  }
+
   if (
     evidence.some(item => !item.error) ||
     logs.some(log => log.action === 'queried')
@@ -168,6 +189,40 @@ function deriveSourceStatus(
   }
 
   return 'unknown'
+}
+
+function readSourceReliability(normalized: JsonObject): SourceReliabilityMeta | null {
+  const value = normalized._reliability
+  if (
+    !isJsonObject(value) ||
+    !isReliabilityStatus(value.status) ||
+    !isAvailability(value.availability) ||
+    typeof value.target !== 'string' ||
+    typeof value.from_cache !== 'boolean' ||
+    typeof value.cache_stale !== 'boolean' ||
+    typeof value.attempts !== 'number' ||
+    typeof value.timeout_seconds !== 'number'
+  ) {
+    return null
+  }
+
+  return {
+    ...value,
+    status: value.status,
+    availability: value.availability,
+    target: value.target,
+    from_cache: value.from_cache,
+    cache_stale: value.cache_stale,
+    attempts: value.attempts,
+    timeout_seconds: value.timeout_seconds,
+    error_kind: typeof value.error_kind === 'string' ? value.error_kind : null,
+    detail: typeof value.detail === 'string' ? value.detail : null,
+    cache_fetched_at:
+      typeof value.cache_fetched_at === 'string' ? value.cache_fetched_at : null,
+    latency_ms: typeof value.latency_ms === 'number' ? value.latency_ms : null,
+    request_version:
+      typeof value.request_version === 'string' ? value.request_version : 'v1',
+  }
 }
 
 function readSourceSignal(normalized: JsonObject): SourceSignal | null {
@@ -225,12 +280,27 @@ function isSourceSignalVerdict(value: unknown): value is SourceSignalVerdict {
   )
 }
 
+function isReliabilityStatus(
+  value: unknown,
+): value is SourceReliabilityMeta['status'] {
+  return value === 'records_found' || value === 'no_records' || value === 'tool_unavailable'
+}
+
+function isAvailability(
+  value: unknown,
+): value is SourceReliabilityMeta['availability'] {
+  return value === 'available' || value === 'degraded' || value === 'unavailable'
+}
+
 function isSkipReason(value: unknown): value is SkipReason {
   return (
     value === 'duplicate' ||
     value === 'disabled' ||
     value === 'no_key' ||
     value === 'unplanned' ||
-    value === 'no_fetcher'
+    value === 'no_fetcher' ||
+    value === 'retry_exhausted' ||
+    value === 'rate_limit_exhausted' ||
+    value === 'budget_exhausted'
   )
 }

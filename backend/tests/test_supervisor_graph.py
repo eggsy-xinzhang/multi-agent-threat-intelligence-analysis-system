@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import cast
 
 import pytest
 
 from app.agents.graph import run_supervisor_system
-from app.core.config import AppConfig, LLMConfig, LoggingConfig, ReasoningConfig
+from app.core.config import AppConfig, LLMConfig, LoggingConfig, PivotConfig, ReasoningConfig
 from app.models import Evidence, IndicatorType, InvestigationStatus, Source, SourcePlan
+from app.observability.audit import evaluate_auditability
 from app.osint.registry import SourceConfig, SourceRegistry
 from app.service import run_fixed_pipeline
 
@@ -88,7 +90,8 @@ class TestSupervisorGraph:
         orch_actions = {l.action for l in r.logs if l.component == "orchestrator"}
         assert orch_actions <= {
             "plan", "route_guard", "stop", "report_finalized",
-            "strategic_pivot_planned", "llm_metadata", "plan_fallback",
+            "strategic_pivot_planned", "strategic_pivot_dispatched",
+            "llm_context", "llm_result", "llm_metadata", "plan_fallback",
         }
 
     def test_decision_trail_has_three_roles(self, tmp_db_store, mock_fetchers):
@@ -125,7 +128,7 @@ class TestSupervisorGraph:
         def fake_complete_json(messages, config=None):
             class R:
                 data = {"gaps": [], "rationale": "LLM says enough evidence.",
-                        "recommended_actions": []}
+                        "recommended_actions": [], "evidence_refs": []}
                 model = "fake-model"
                 latency_ms = 5.0
                 prompt_tokens = 10
@@ -177,7 +180,8 @@ class TestSupervisorGraph:
                 return _R({"claims": [], "rationale": "floor only"})
             reason_calls["assess"] += 1           # assess call
             note = f"round {reason_calls['assess']} analyst note"
-            return _R({"gaps": ["still thin"], "rationale": note, "recommended_actions": []})
+            return _R({"gaps": ["still thin"], "rationale": note,
+                       "recommended_actions": [], "evidence_refs": []})
 
         # Orchestrator planner: reasoning while report stale; on the first fresh report
         # re-query whois (loop), on the second fresh report end.
@@ -186,12 +190,16 @@ class TestSupervisorGraph:
         def fake_plan(messages, config=None):
             user = json.loads(messages[1]["content"])
             if not user["report_fresh"]:
-                return _R({"next": "reasoning", "subgoal": None, "plan_reason": "assess"})
+                return _R({"next": "reasoning", "subgoal": None,
+                           "plan_reason": "assess", "evidence_refs": []})
             plan_fresh["n"] += 1
             if plan_fresh["n"] == 1:
-                return _R({"next": "executor", "subgoal": {"sources": ["whois"]},
-                           "plan_reason": "re-query whois"})
-            return _R({"next": "end", "subgoal": None, "plan_reason": "done"})
+                return _R({"next": "executor", "subgoal": {
+                    "scope": "enrich", "target": "example.com",
+                    "target_type": "domain", "sources": ["whois"],
+                }, "plan_reason": "re-query whois", "evidence_refs": []})
+            return _R({"next": "end", "subgoal": None, "plan_reason": "done",
+                       "evidence_refs": []})
 
         monkeypatch.setattr("app.agents.reasoning.complete_json", fake_reason)
         monkeypatch.setattr("app.agents.orchestrator.complete_json", fake_plan)
@@ -205,7 +213,9 @@ class TestSupervisorGraph:
         # The planner's executor route reached Executor for a second whois attempt (a
         # duplicate -> skipped), proving the loop actually ran.
         plan_logs = [l for l in r.logs if l.component == "orchestrator" and l.action == "plan"]
-        exec_plan = [l for l in plan_logs if '"route": "executor"' in l.detail]
+        # The initial deterministic plan is structured too (audit-v2), so select the
+        # later LLM plan by its stated reason rather than the shared executor route.
+        exec_plan = [l for l in plan_logs if '"reason": "re-query whois"' in l.detail]
         assert exec_plan
         after = [l for l in sorted(r.logs, key=lambda x: x.step) if l.step > exec_plan[0].step]
         whois_after = [l for l in after if l.component == "whois"]
@@ -215,6 +225,88 @@ class TestSupervisorGraph:
         finalized = [l for l in r.logs if l.action == "report_finalized"]
         assert len(finalized) == 1
         assert r.report is not None
+        audit = evaluate_auditability(r)
+        llm_check = next(check for check in audit.checks if check.name == "llm_context_chain")
+        assert llm_check.passed is True
+        context_log = next(log for log in r.logs if log.action == "llm_context")
+        payload = json.loads(context_log.detail)
+        payload["packed_context"]["context_manifest"]["included_evidence_bytes"] += 1
+        context_log.detail = json.dumps(payload)
+        tampered = evaluate_auditability(r)
+        assert "llm_context_chain" in tampered.broken_links
+
+    def test_strategic_pivot_executes_then_returns_to_reasoning(
+        self, monkeypatch, tmp_db_store
+    ):
+        """T13 end-to-end: lead -> Orchestrator -> Executor -> Reasoning -> terminal."""
+        pivot_cfg = PivotConfig(
+            enabled=True,
+            allowed_relations=frozenset({"same_otx_pulse"}),
+            max_entities_per_attribute=10,
+            max_depth=1,
+            max_breadth=3,
+            max_total=2,  # primary + exactly one strategic target
+            exclude_shared_infra=True,
+        )
+        cfg = dataclasses.replace(_reasoning_cfg(mode="rule"), pivot=pivot_cfg)
+        for module in (
+            "app.agents.graph", "app.agents.executor",
+            "app.agents.orchestrator", "app.agents.reasoning",
+        ):
+            monkeypatch.setattr(f"{module}.get_config", lambda cfg=cfg: cfg)
+
+        calls: list[str] = []
+
+        class _FakeOtx:
+            def fetch(self, indicator: str, investigation_id: str) -> Evidence:
+                calls.append(indicator)
+                return Evidence(
+                    investigation_id=investigation_id,
+                    source=Source.otx,
+                    raw_data={"candidate_bait": True},
+                    normalized={"signal": {
+                        "source_score": 0.2, "source_verdict": "suspicious",
+                        "signal_time": None, "categories": [],
+                    }},
+                )
+
+        monkeypatch.setattr("app.agents.executor.FETCHERS", {Source.otx: _FakeOtx()})
+        monkeypatch.setattr(
+            "app.agents.executor._extract_pivot_candidates",
+            lambda *args, **kwargs: ([{
+                "relation": "same_otx_pulse", "candidate_value": "9.9.9.9",
+                "candidate_type": "ip", "source": "otx", "group_size": 2,
+                "context": {"pulse_id": "p1"},
+            }], 0),
+        )
+
+        class _OtxRegistry:
+            def plan_for(self, indicator_type: IndicatorType) -> SourcePlan:
+                return SourcePlan(indicator="", type=indicator_type, sources=[Source.otx])
+
+            def config_for(self, source: Source) -> SourceConfig:
+                return SourceConfig(
+                    name="otx", tier=1, supported_types=["ip"], requires_key=False,
+                    enabled=True, timeout=5, api_key_env=None,
+                )
+
+            @property
+            def source_names(self) -> list[str]:
+                return ["otx"]
+
+        result = run_supervisor_system(
+            "1.2.3.4", store=tmp_db_store, max_iterations=3,
+            registry=cast(SourceRegistry, _OtxRegistry()),
+        )
+
+        assert calls == ["1.2.3.4", "9.9.9.9"]
+        assert result.iterations == 2
+        assert any(l.action == "strategic_pivot_dispatched" for l in result.logs)
+        assert len([l for l in result.logs if l.action == "assessment_metrics"]) == 2
+        pivot_evidence = [e for e in result.evidence if e.derived_from == "1.2.3.4"]
+        assert len(pivot_evidence) == 1
+        assert pivot_evidence[0].normalized["signal"]["entity_value"] == "9.9.9.9"
+        assert result.report is not None
 
     def test_two_vc_sources_agreeing_stops_on_first_round(
         self, monkeypatch, tmp_db_store

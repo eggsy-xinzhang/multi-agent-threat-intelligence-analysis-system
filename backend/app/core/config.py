@@ -39,6 +39,16 @@ class LoggingConfig:
     log_llm_metadata: bool
 
 
+@dataclass(frozen=True)
+class ObservabilityConfig:
+    """Side-channel runtime recording; never participates in agent decisions."""
+
+    trulens_enabled: bool = False
+    app_name: str = "osint-agent"
+    app_version: str = "audit-v2"
+    failure_mode: Literal["fail_open", "strict"] = "fail_open"
+
+
 # ---------------------------------------------------------------------------
 # Scoring config (L3 — D3/D4/D5/D3a). All numbers are runnable defaults calibrated at L3.5.
 # ---------------------------------------------------------------------------
@@ -144,6 +154,22 @@ class PlannerConfig:
 
 
 @dataclass(frozen=True)
+class ContextPolicy:
+    """Deterministic limits for the evidence portion of every LLM context."""
+
+    max_evidence_items: int = 96
+    max_evidence_bytes: int = 60_000
+
+
+@dataclass(frozen=True)
+class ExecutionBudgetConfig:
+    """Hard source-query budgets enforced by Executor, independent of the LLM."""
+
+    max_tool_calls_per_round: int = 16
+    max_total_tool_calls: int = 256
+
+
+@dataclass(frozen=True)
 class PivotConfig:
     """L4 T10/T11 — strategic pivot harness (Phase 3). Ships disabled (`enabled=False`
     v0), same "build but don't enable" pattern as URLHaus: candidate extraction (T10) and
@@ -153,23 +179,17 @@ class PivotConfig:
     the selectivity WHITELIST (only strong/medium relations that introduce a genuinely
     NEW indicator; see L4落地清单.md "strategic pivot harness v0").
 
-    T11 scope decision: this harness PLANS a pivot (filters candidates, constructs what
-    the subgoal would be, logs it for observability) but does NOT loop the graph into
-    EXECUTING it. T12 (pivot_scope isolation) is done and makes execution SAFE, but
-    the graph-level dispatch — routing Orchestrator to actually send a pivot subgoal to
-    Executor — belongs to a separate task (T13, not yet scheduled). Until T13 lands,
-    pivot_plan is observable and inert. See also already_pivoted_count note below.
+    T13 dispatches a filtered target to Executor for one enrichment-only round, then
+    routes the expanded evidence through Reasoning before another pivot can run. The
+    transient state keeps pending and dispatched ledgers for audit, dedup, and budgets.
 
     max_entities_per_attribute: selectivity gate (D-b) — a candidate value whose
     group_size exceeds this is shared by too many entities to be a meaningful pivot
     (noise, not signal) and is dropped, gated by exclude_shared_infra.
     max_breadth: per-round cap on how many surviving candidates to plan for.
-    max_total: hard cap on total pivot objects for the whole investigation (depth-0
-    only is ever populated today — see the class docstring above on why depth-1+
-    isn't wired yet).
-    max_depth: documented for D-b completeness; not yet enforced in code because
-    there is no recursive extraction loop to bound (T10 only ever extracts from
-    depth-0 evidence) — enforcing it now would be code with nothing to constrain.
+    max_total: hard cap on all investigation objects (primary + pending/dispatched pivots).
+    max_depth: maximum derived depth. T13 implements a conservative depth-1 ceiling:
+    strategic rounds cannot extract more candidates or run local pivot fan-out.
     """
 
     enabled: bool
@@ -186,6 +206,7 @@ class AppConfig:
     llm: LLMConfig
     reasoning: ReasoningConfig
     logging: LoggingConfig
+    observability: ObservabilityConfig = field(default_factory=ObservabilityConfig)
     # Defaults to runnable scoring config so call sites that build AppConfig directly (e.g. LLM
     # wrapper tests) need not specify it. load_config() always supplies the parsed one.
     scoring: ScoringConfig = field(default_factory=lambda: _load_scoring({}))
@@ -195,6 +216,8 @@ class AppConfig:
     planner: PlannerConfig = field(
         default_factory=lambda: PlannerConfig(max_actions_per_round=None)
     )
+    context_policy: ContextPolicy = field(default_factory=ContextPolicy)
+    execution_budget: ExecutionBudgetConfig = field(default_factory=ExecutionBudgetConfig)
     pivot: PivotConfig = field(
         default_factory=lambda: PivotConfig(
             enabled=False,
@@ -316,6 +339,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     llm_raw = raw.get("llm", {})
     reasoning_raw = raw.get("reasoning", {})
     logging_raw = raw.get("logging", {})
+    observability_raw = raw.get("observability", {})
+    observability_failure_mode = str(
+        observability_raw.get("failure_mode", "fail_open")
+    )
+    if observability_failure_mode not in {"fail_open", "strict"}:
+        raise ValueError("observability.failure_mode must be 'fail_open' or 'strict'")
 
     mode = str(reasoning_raw.get("mode", "rule"))
     if mode not in {"rule", "llm"}:
@@ -327,6 +356,26 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     early_stop_raw = raw.get("early_stop", {})
     planner_raw = raw.get("planner", {})
     max_actions = planner_raw.get("max_actions_per_round")
+    context_raw = raw.get("context", {})
+    execution_budget_raw = raw.get("execution_budget", {})
+    max_evidence_items = int(context_raw.get("max_evidence_items", 96))
+    max_evidence_bytes = int(context_raw.get("max_evidence_bytes", 60_000))
+    max_tool_calls_per_round = int(
+        execution_budget_raw.get("max_tool_calls_per_round", 16)
+    )
+    max_total_tool_calls = int(execution_budget_raw.get("max_total_tool_calls", 256))
+    for name, value in {
+        "context.max_evidence_items": max_evidence_items,
+        "context.max_evidence_bytes": max_evidence_bytes,
+        "execution_budget.max_tool_calls_per_round": max_tool_calls_per_round,
+        "execution_budget.max_total_tool_calls": max_total_tool_calls,
+    }.items():
+        if value <= 0:
+            raise ValueError(f"{name} must be greater than zero")
+    if max_tool_calls_per_round > max_total_tool_calls:
+        raise ValueError(
+            "execution_budget.max_tool_calls_per_round cannot exceed max_total_tool_calls"
+        )
     pivot_raw = raw.get("pivot", {})
     pivot_default_relations = ["same_otx_pulse", "passive_dns_recent"]
 
@@ -345,6 +394,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         logging=LoggingConfig(
             log_llm_metadata=bool(logging_raw.get("log_llm_metadata", True))
         ),
+        observability=ObservabilityConfig(
+            trulens_enabled=bool(observability_raw.get("trulens_enabled", False)),
+            app_name=str(observability_raw.get("app_name", "osint-agent")),
+            app_version=str(observability_raw.get("app_version", "audit-v2")),
+            failure_mode=observability_failure_mode,  # type: ignore[arg-type]
+        ),
         scoring=_load_scoring(raw),
         early_stop=EarlyStopConfig(
             min_agreeing=int(early_stop_raw.get("min_agreeing", 2)),
@@ -352,6 +407,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         ),
         planner=PlannerConfig(
             max_actions_per_round=int(max_actions) if max_actions is not None else None,
+        ),
+        context_policy=ContextPolicy(
+            max_evidence_items=max_evidence_items,
+            max_evidence_bytes=max_evidence_bytes,
+        ),
+        execution_budget=ExecutionBudgetConfig(
+            max_tool_calls_per_round=max_tool_calls_per_round,
+            max_total_tool_calls=max_total_tool_calls,
         ),
         pivot=PivotConfig(
             enabled=bool(pivot_raw.get("enabled", False)),

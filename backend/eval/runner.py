@@ -11,16 +11,22 @@ Runner registry (as of L3):
     system — run_supervisor_system: full LangGraph supervisor loop
 """
 
+# Environment variables must be loaded before importing modules that initialize config.
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import subprocess
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 
@@ -30,11 +36,13 @@ from app.agents.graph import run_supervisor_system
 from app.baselines.b0 import run_single_llm_baseline
 from app.models import IndicatorType, InvestigationResult
 from app.osint.registry import SourceRegistry
+from app.osint.reliability import strict_replay
 from app.service import run_fixed_pipeline
 from app.storage.db import build_engine, make_session_factory
 from app.storage.repository import SqliteStore
 from eval.dataset import DatasetCase, load_dataset
 from eval.metrics import CaseMetrics, compute_case_metrics
+from eval.snapshot import import_snapshot
 
 RUNNERS: dict[str, Callable[..., InvestigationResult]] = {
     "b0": run_single_llm_baseline,       # added in L2b
@@ -71,6 +79,28 @@ class EvalSummary:
     mean_latency_ms: float | None
     verdict_accuracy: float | None  # mean over decisive-gold cases; None for b0/b1 or no decisive
     verdict_coverage: float | None  # non-unknown predictions / decisive-gold; None for b0/b1
+    outputs: list[EvalCaseOutput]
+    run_manifest: dict[str, Any]
+
+
+@dataclass
+class EvalCaseOutput:
+    """Sanitized per-case output retained for blinded expert review.
+
+    Metrics stay in CaseMetrics. This artifact preserves what an analyst would see
+    without exposing agent traces, runner identity inside the report body, or DB rows.
+    """
+
+    case_id: str
+    indicator: str
+    indicator_type: str
+    split: str
+    gold_label: str
+    runner: str
+    status: str
+    error: str | None
+    report: dict[str, Any]
+    case_metadata: dict[str, Any]
 
 
 def run_eval(
@@ -79,6 +109,9 @@ def run_eval(
     splits: set[str] | None = None,
     output_dir: Path | None = None,
     eval_db_url: str | None = None,
+    snapshot_path: Path | None = None,
+    require_clean: bool = False,
+    model_freeze_id: str | None = None,
 ) -> EvalSummary:
     """Run evaluation over dataset cases and return an EvalSummary.
 
@@ -100,23 +133,52 @@ def run_eval(
 
     if eval_db_url is None:
         EVAL_DB_DEFAULT.parent.mkdir(parents=True, exist_ok=True)
-    engine = build_engine(eval_db_url or f"sqlite:///{EVAL_DB_DEFAULT}")
+    active_db_url = eval_db_url or f"sqlite:///{EVAL_DB_DEFAULT}"
+    cases_data = load_dataset(dataset_path, splits=splits)
+    run_manifest = _build_run_manifest(
+        Path(dataset_path), runner_name, snapshot_path=snapshot_path,
+        model_freeze_id=model_freeze_id,
+    )
+    formal_holdout = "holdout" in actual_splits
+    if formal_holdout and snapshot_path is None:
+        raise ValueError("formal holdout requires --snapshot strict offline replay")
+    if formal_holdout and not model_freeze_id:
+        raise ValueError("formal holdout requires a non-empty --model-freeze-id")
+    unresolved = [
+        case["id"] for case in cases_data
+        if case["label"] == "unknown" or bool(dict(case).get("requires_expert_label"))
+    ]
+    if formal_holdout and unresolved:
+        raise ValueError(
+            "formal holdout contains unresolved expert labels: "
+            f"{len(unresolved)} case(s)"
+        )
+    if (require_clean or formal_holdout) and run_manifest["git"]["dirty"]:
+        raise ValueError("formal evaluation requires a clean git worktree")
+    if snapshot_path is not None:
+        run_manifest["snapshot_import"] = import_snapshot(active_db_url, snapshot_path)
+    engine = build_engine(active_db_url)
     session_factory = make_session_factory(engine)
 
-    cases_data = load_dataset(dataset_path, splits=splits)
-    case_metrics = [
-        _run_one_case(
-            case, runner_fn, session_factory,
-            runner_supports_verdict=supports_verdict,
-        )
-        for case in cases_data
-    ]
+    replay_context = strict_replay() if snapshot_path is not None else nullcontext()
+    with replay_context:
+        case_runs = [
+            _run_one_case(
+                case, runner_fn, session_factory, runner_name=runner_name,
+                runner_supports_verdict=supports_verdict,
+            )
+            for case in cases_data
+        ]
+    case_metrics = [metric for metric, _ in case_runs]
+    case_outputs = [output for _, output in case_runs]
 
     summary = _build_summary(
         runner=runner_name,
         dataset_path=str(dataset_path),
         splits_used=sorted(actual_splits),
         cases=case_metrics,
+        outputs=case_outputs,
+        run_manifest=run_manifest,
         runner_supports_verdict=supports_verdict,
     )
 
@@ -159,8 +221,9 @@ def _run_one_case(
     case: DatasetCase,
     runner_fn: Callable[..., InvestigationResult],
     session_factory: Callable,
+    runner_name: str,
     runner_supports_verdict: bool = False,
-) -> CaseMetrics:
+) -> tuple[CaseMetrics, EvalCaseOutput]:
     error: str | None = None
     result: InvestigationResult | None = None
     start = time.monotonic()
@@ -175,10 +238,126 @@ def _run_one_case(
     latency_ms = (time.monotonic() - start) * 1000
     # Denominator computed AFTER the run: it depends on whether a local pivot fired.
     enabled_source_count = _coverage_denominator(case["type"], result)
-    return compute_case_metrics(
+    metric = compute_case_metrics(
         result, case, enabled_source_count, error=error, latency_ms=latency_ms,
         runner_supports_verdict=runner_supports_verdict,
     )
+    output = _build_case_output(case, runner_name, result, error)
+    return metric, output
+
+
+def _build_case_output(
+    case: DatasetCase,
+    runner_name: str,
+    result: InvestigationResult | None,
+    error: str | None,
+) -> EvalCaseOutput:
+    """Create one stable, runner-neutral report view for expert evaluation."""
+    if result is None:
+        return EvalCaseOutput(
+            case_id=case["id"], indicator=case["indicator"],
+            indicator_type=case["type"], split=case["split"],
+            gold_label=case["label"], runner=runner_name, status="failed",
+            error=error, report=_empty_report(),
+            case_metadata=_case_metadata(case),
+        )
+
+    evidence = [
+        {
+            "source": item.source.value,
+            "verdict": item.verdict.value,
+            "normalized": item.normalized,
+            "error": item.error,
+            "derived_from": item.derived_from,
+        }
+        for item in result.evidence
+    ]
+    if result.report is not None:
+        content = result.report
+        report: dict[str, Any] = {
+            "schema_version": 1,
+            "verdict": content.verdict.value,
+            "confidence": content.confidence,
+            "risk_score": content.risk_score,
+            "risk_level": content.risk_level.value,
+            "summary": content.rationale,
+            "claims": [claim.model_dump(mode="json") for claim in content.evidence_claims],
+            "gaps": content.gaps,
+            "recommendations": content.recommended_actions,
+            "evidence": evidence,
+        }
+    elif runner_name == "b0":
+        output: dict[str, Any] = {}
+        for log in result.logs:
+            if log.component == "b0" and log.action == "llm_baseline":
+                try:
+                    detail = json.loads(log.detail)
+                    candidate = detail.get("output", {})
+                    if isinstance(candidate, dict):
+                        output = candidate
+                except (json.JSONDecodeError, AttributeError):
+                    pass
+                break
+        report = {
+            "schema_version": 1,
+            "verdict": None,
+            "confidence": None,
+            "risk_score": None,
+            "risk_level": None,
+            "summary": str(output.get("rationale", "")),
+            "claims": [],
+            "gaps": output.get("gaps", []),
+            "recommendations": output.get("recommended_next", []),
+            "evidence": [],
+        }
+    else:
+        report = {
+            "schema_version": 1,
+            "verdict": None,
+            "confidence": None,
+            "risk_score": None,
+            "risk_level": None,
+            "summary": "",
+            "claims": [],
+            "gaps": [],
+            "recommendations": [],
+            "evidence": evidence,
+        }
+
+    return EvalCaseOutput(
+        case_id=case["id"], indicator=case["indicator"],
+        indicator_type=case["type"], split=case["split"],
+        gold_label=case["label"], runner=runner_name,
+        status=result.status.value, error=error, report=report,
+        case_metadata=_case_metadata(case),
+    )
+
+
+def _empty_report() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "verdict": None,
+        "confidence": None,
+        "risk_score": None,
+        "risk_level": None,
+        "summary": "",
+        "claims": [],
+        "gaps": [],
+        "recommendations": [],
+        "evidence": [],
+    }
+
+
+def _case_metadata(case: DatasetCase) -> dict[str, Any]:
+    keys = (
+        "evaluation_role", "scenarios", "detectors", "temporal_context",
+        "attack_phases", "occurrence_count", "attack_window_occurrences",
+        "background_occurrences", "source_paths", "role_counts",
+        "provenance_samples", "adjudicated_reference", "label_evidence",
+        "requires_expert_label",
+    )
+    raw_case: dict[str, Any] = dict(case)
+    return {key: raw_case[key] for key in keys if key in raw_case}
 
 
 def _build_summary(
@@ -186,6 +365,8 @@ def _build_summary(
     dataset_path: str,
     splits_used: list[str],
     cases: list[CaseMetrics],
+    outputs: list[EvalCaseOutput],
+    run_manifest: dict[str, Any],
     runner_supports_verdict: bool = False,
 ) -> EvalSummary:
     n = len(cases)
@@ -203,6 +384,8 @@ def _build_summary(
             mean_latency_ms=None,
             verdict_accuracy=None,
             verdict_coverage=None,
+            outputs=outputs,
+            run_manifest=run_manifest,
         )
 
     pipeline_success_rate = sum(1 for c in cases if c.pipeline_success) / n
@@ -252,7 +435,72 @@ def _build_summary(
         mean_latency_ms=mean_latency_ms,
         verdict_accuracy=verdict_accuracy,
         verdict_coverage=verdict_coverage,
+        outputs=outputs,
+        run_manifest=run_manifest,
     )
+
+
+def _sha256_file(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def _sha256_python_tree(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        if "results" in path.parts:
+            continue
+        relative = path.relative_to(root).as_posix().encode("utf-8")
+        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(relative)
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _build_run_manifest(
+    dataset_path: Path,
+    runner_name: str,
+    *,
+    snapshot_path: Path | None,
+    model_freeze_id: str | None,
+) -> dict[str, Any]:
+    backend_root = Path(__file__).parents[1]
+    repo_root = backend_root.parent
+    git_sha: str | None = None
+    dirty: bool | None = None
+    try:
+        git_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo_root, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+        dirty = bool(subprocess.run(
+            ["git", "status", "--porcelain"], cwd=repo_root, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip())
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return {
+        "schema_version": 1,
+        "runner": runner_name,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "dataset": {
+            "path": str(dataset_path),
+            "sha256": _sha256_file(dataset_path),
+        },
+        "configuration": {
+            "model_freeze_id": model_freeze_id,
+            "config_yaml_sha256": _sha256_file(backend_root / "config.yaml"),
+            "sources_yaml_sha256": _sha256_file(
+                backend_root / "app" / "osint" / "sources.yaml"
+            ),
+            "python_tree_sha256": _sha256_python_tree(backend_root),
+        },
+        "snapshot": {
+            "strict_replay": snapshot_path is not None,
+            "path": str(snapshot_path) if snapshot_path is not None else None,
+            "sha256": _sha256_file(snapshot_path) if snapshot_path is not None else None,
+        },
+        "git": {"commit": git_sha, "dirty": dirty},
+    }
 
 
 def _write_output(summary: EvalSummary, output_dir: Path) -> tuple[Path, Path]:
@@ -281,7 +529,7 @@ def _write_output(summary: EvalSummary, output_dir: Path) -> tuple[Path, Path]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run OSINT eval over a smoke/dev dataset.",
+        description="Run OSINT eval over a smoke/dev/holdout dataset.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -304,6 +552,18 @@ def main() -> None:
         "--eval-db", default=None,
         help="SQLAlchemy URL for the eval DB (default: eval/results/eval_runs.db)",
     )
+    parser.add_argument(
+        "--snapshot", type=Path, default=None,
+        help="sealed cache snapshot; enables strict offline replay with no live fallback",
+    )
+    parser.add_argument(
+        "--require-clean", action="store_true",
+        help="reject the run when the git worktree has uncommitted changes",
+    )
+    parser.add_argument(
+        "--model-freeze-id", default=None,
+        help="pre-registered model/decoding selection ID; mandatory for holdout",
+    )
     args = parser.parse_args()
 
     splits = {s.strip() for s in args.splits.split(",")}
@@ -313,6 +573,9 @@ def main() -> None:
         splits=splits,
         output_dir=args.output,
         eval_db_url=args.eval_db,
+        snapshot_path=args.snapshot,
+        require_clean=args.require_clean,
+        model_freeze_id=args.model_freeze_id,
     )
 
     print(f"\n=== Eval: {summary.runner}  |  {summary.case_count} cases  |  splits={summary.splits_used} ===")
@@ -326,13 +589,13 @@ def main() -> None:
     if summary.verdict_accuracy is not None:
         print(f"  verdict_accuracy      : {summary.verdict_accuracy:.1%}")
     elif RUNNER_SUPPORTS_VERDICT.get(summary.runner, False):
-        print(f"  verdict_accuracy      : null (no decisive-gold cases in dataset)")
+        print("  verdict_accuracy      : null (no decisive-gold cases in dataset)")
     else:
-        print(f"  verdict_accuracy      : null (runner does not support verdict)")
+        print("  verdict_accuracy      : null (runner does not support verdict)")
     if summary.verdict_coverage is not None:
         print(f"  verdict_coverage      : {summary.verdict_coverage:.1%}")
     else:
-        print(f"  verdict_coverage      : null")
+        print("  verdict_coverage      : null")
     if args.output:
         print(f"  results written to    : {args.output}/")
 

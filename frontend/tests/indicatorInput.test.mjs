@@ -19,20 +19,25 @@ test('allows IPv4 IPv6 and domain indicators without blocking legal IPv6', () =>
   }
 })
 
-test('marks URL hash and alert-like indicators as unconfirmed but still submit-capable', () => {
+test('marks URL and hash inputs as confirmed', () => {
   const samples = [
     ['https://example.com/path', 'url'],
     ['44d88612fea8a8f36de82e1278abb02f', 'hash'],
-    ['alert:suspicious-login', 'alert'],
   ]
 
   for (const [value, kind] of samples) {
     const state = describeIndicatorInput(value)
     assert.equal(state.canSubmit, true)
     assert.equal(state.kind, kind)
-    assert.equal(state.tone, 'warning')
-    assert.match(state.message, /未 confirmed/)
+    assert.equal(state.tone, 'confirmed')
   }
+})
+
+test('keeps alert-like text submit-capable but directs users to complete alert mode', () => {
+  const state = describeIndicatorInput('alert:suspicious-login')
+  assert.equal(state.canSubmit, true)
+  assert.equal(state.kind, 'alert')
+  assert.equal(state.tone, 'warning')
 })
 
 test('blocks only empty input and leaves unknown formats to backend validation', () => {

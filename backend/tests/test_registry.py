@@ -106,6 +106,24 @@ def test_config_for_dns(registry: SourceRegistry) -> None:
     assert cfg.requires_key is False
     assert "domain" in cfg.supported_types
     assert cfg.timeout == 5
+    assert cfg.cache_ttl_seconds == 3600
+    assert cfg.stale_if_error_seconds == 86400
+
+
+def test_reliability_policy_fields_are_loaded(tmp_path: Path) -> None:
+    path = tmp_path / "sources.yaml"
+    path.write_text(
+        _FIXTURE_YAML.replace(
+            "    timeout: 5\n",
+            "    timeout: 5\n"
+            "    cache_ttl_seconds: 60\n"
+            "    stale_if_error_seconds: 600\n",
+            1,
+        )
+    )
+    cfg = SourceRegistry(path=path).config_for(Source.dns)
+    assert cfg.cache_ttl_seconds == 60
+    assert cfg.stale_if_error_seconds == 600
 
 
 def test_config_for_unknown_source_raises(registry: SourceRegistry) -> None:

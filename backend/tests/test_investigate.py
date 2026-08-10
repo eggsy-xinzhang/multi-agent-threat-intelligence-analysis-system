@@ -143,8 +143,9 @@ def test_investigate_dns_failure_still_completes(store: SqliteStore) -> None:
 
     assert result.status == InvestigationStatus.completed
     dns_evs = [e for e in result.evidence if e.source == Source.dns]
-    assert len(dns_evs) == 1
-    assert dns_evs[0].error == "NXDOMAIN"
+    assert len(dns_evs) == 2
+    assert all(item.error == "NXDOMAIN" for item in dns_evs)
+    assert any(log.action == "source_retry" for log in result.logs)
 
 
 # ---------------------------------------------------------------------------

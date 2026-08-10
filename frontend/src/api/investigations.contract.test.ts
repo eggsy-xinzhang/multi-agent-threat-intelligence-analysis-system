@@ -9,6 +9,7 @@ import {
 import type {
   HealthResponse,
   InvestigationResult,
+  JsonObject,
   ReportContent,
 } from '../types'
 
@@ -21,7 +22,7 @@ type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <
 type Assert<T extends true> = T
 
 type ApiClientContractAssertions = [
-  Assert<Equal<Parameters<typeof createInvestigation>, [string]>>,
+  Assert<Equal<Parameters<typeof createInvestigation>, [string | JsonObject]>>,
   Assert<Equal<ReturnType<typeof createInvestigation>, Promise<InvestigationResult>>>,
   Assert<Equal<Parameters<typeof getInvestigation>, [string]>>,
   Assert<Equal<ReturnType<typeof getInvestigation>, Promise<InvestigationResult>>>,
@@ -41,7 +42,7 @@ export const apiClientContract = {
   getReport,
   normalizeApiErrorMessage,
 } satisfies {
-  createInvestigation: (indicator: string) => Promise<InvestigationResult>
+  createInvestigation: (input: string | JsonObject) => Promise<InvestigationResult>
   getHealth: () => Promise<HealthResponse>
   getInvestigation: (id: string) => Promise<InvestigationResult>
   getReport: (id: string) => Promise<ReportContent>
